@@ -1,6 +1,11 @@
 #pragma once
 
+
+#include <type_traits>
+
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -13,6 +18,27 @@
 
 namespace vamp::planning::constraint
 {
+    // How the last projection loop (ConstraintSet::descend) ended, for debugging.
+    enum struct ProjectionExit : std::uint8_t
+    {
+        Converged,      // a lane (any-mode) or every lane (all-mode) is within the tolerance
+        MaxIterations,  // the iteration cap was reached without converging
+        Stalled,        // every lane's step was below the stall threshold
+        Drifted,        // the drift guard tripped (a lane, in all-mode; every lane, in any-mode)
+    };
+
+    struct ProjectionDiagnostics
+    {
+        ProjectionExit exit{ProjectionExit::Converged};
+        std::size_t iterations{0};  // steps taken
+        float best_error{0.F};      // the smallest squared error over the lanes at the end
+        float drift_threshold{0.F};    // Drifted: the guard's threshold (weighted joint distance)
+        float drift_move_prev{0.F};    // Drifted: the smallest over the lanes of the weighted joint move of the last iteration
+        float drift_move_start{0.F};   // Drifted: the smallest over the lanes of the weighted joint distance from the projection's start
+        bool drift_from_start{false};  // Drifted: the guard tripped on the distance from the projection's start (else from the previous iterate)
+        std::uint32_t limit_mask{0};   // joints of the best-error lane at a joint limit when the projection ended (bit i = joint i)
+    };
+
     // Runtime collection of constraints defining a manifold, with the iterative-projection
     // loops planners use. An empty set is valid and satisfied everywhere. Not thread-safe
     // (constraints cache per-evaluation state): use one set (with unshared constraints) per
@@ -31,6 +57,15 @@ namespace vamp::planning::constraint
         explicit ConstraintSet(std::vector<Ptr> constraints, ConstraintSettings settings = {}) noexcept
           : constraints_(std::move(constraints)), settings_(settings)
         {
+            if (settings_.metric_weights.size() == Robot::dimension)
+            {
+                weighted_ = true;
+                for (auto i = 0U; i < Robot::dimension; ++i)
+                {
+                    weights2_[i] = settings_.metric_weights[i] * settings_.metric_weights[i];
+                }
+            }
+
             // The flag lives in the (shared) constraint objects, like their evaluation caches:
             // do not share one constraint between sets with different settings.
             for (const auto &constraint : constraints_)
@@ -47,6 +82,12 @@ namespace vamp::planning::constraint
         auto settings() const noexcept -> const ConstraintSettings &
         {
             return settings_;
+        }
+
+        // How the most recent project_all / project_any / project ended (mutable, like the constraints' caches).
+        auto last_projection() const noexcept -> const ProjectionDiagnostics &
+        {
+            return last_projection_;
         }
 
         // Hand the constraints the per-lane curve parameter of the states about to be projected or checked (see
@@ -267,6 +308,24 @@ namespace vamp::planning::constraint
             return d;
         }
 
+        // The squared distance in the metric of the run (ConstraintSettings::metric_weights, the raw distance without
+        // them), which the drift guards measure in.
+        auto metric_squared_distance(const Block &a, const Block &b) const noexcept -> Row
+        {
+            if (not weighted_)
+            {
+                return squared_distance(a, b);
+            }
+
+            auto d = Row::fill(weights2_[0]) * ((a[0] - b[0]) * (a[0] - b[0]));
+            for (auto i = 1U; i < Robot::dimension; ++i)
+            {
+                d = d + Row::fill(weights2_[i]) * ((a[i] - b[i]) * (a[i] - b[i]));
+            }
+
+            return d;
+        }
+
     private:
         // Most rows of the stacked step (settings().stacked), on the stack; larger sets take the step per constraint
         static constexpr std::size_t max_stacked_rows = 32;
@@ -274,8 +333,89 @@ namespace vamp::planning::constraint
         // One damped least-squares step on the stacked rows of all constraints, J^T (J J^T + lambda I)^-1 e per lane: the
         // manifold-defining rows, and the others (the hinges) only while their error is not zero. The joint limits are
         // taken by clamping (integrate_step).
+        // Whether the robot's header has the generated stacked kernel (Robot::stacked_rows, solve_stacked_error_lm_inner)
+        template <typename R, typename = void>
+        struct has_stacked_kernel : std::false_type
+        {
+        };
+
+        template <typename R>
+        struct has_stacked_kernel<R, std::void_t<decltype(R::stacked_rows)>> : std::true_type
+        {
+        };
+
+        // The stacked step as one generated SIMD kernel, for a set whose rows are exactly those the kernel was generated for (the
+        // multi-end-effector curve and the CoM). Rows of a constraint that is not manifold-defining (the CoM hinge) count only
+        // while violated, as in the general step: their Jacobian rows are zeroed per lane otherwise. False (nothing done) if a
+        // constraint cannot give its rows in SIMD form.
+        auto stacked_kernel_step(Block &q) const noexcept -> bool
+        {
+            if constexpr (has_stacked_kernel<Robot>::value)
+            {
+                constexpr std::size_t n = Robot::dimension;
+                constexpr std::size_t rows = Robot::stacked_rows;
+                if (total_rows() != rows or rows > max_stacked_rows)
+                {
+                    return false;
+                }
+
+                // the error and Jacobian of q are cached by the squared_error() call the descent made at q (the per-constraint steps
+                // use the same cache), so they are not evaluated again here
+
+                struct Input
+                {
+                    std::array<Row, rows * n> jac;
+                    std::array<Row, rows> err;
+
+                    auto operator[](std::size_t index) const noexcept -> Row
+                    {
+                        return (index < rows * n) ? jac[index] : err[index - rows * n];
+                    }
+                } input;
+
+                std::size_t first = 0;
+                for (const auto &c : constraints_)
+                {
+                    if (not c->copy_error_jacobian(input.err.data() + first, input.jac.data() + first * n))
+                    {
+                        return false;
+                    }
+
+                    first += c->n_rows();
+                }
+
+                std::array<bool, max_stacked_rows> active{};
+                active_rows(active.data());
+                for (auto r = 0U; r < rows; ++r)
+                {
+                    if (not active[r])
+                    {
+                        const auto violated = (input.err[r] * input.err[r]) > 0.F;
+                        for (auto j = 0U; j < n; ++j)
+                        {
+                            input.jac[r * n + j] = violated & input.jac[r * n + j];
+                        }
+                    }
+                }
+
+                Block gradient;
+                Robot::template solve_stacked_error_lm_inner<rake>(input, gradient);
+                integrate_step<Robot, rake>(q, gradient, settings_.descend_rate);
+                return true;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
         void stacked_step(Block &q) const noexcept
         {
+            if (stacked_kernel_step(q))
+            {
+                return;
+            }
+
             constexpr std::size_t n = Robot::dimension;
             constexpr float damping = 1e-4F;
 
@@ -399,29 +539,84 @@ namespace vamp::planning::constraint
             const auto start = q;
             Block prev;
 
+            auto exit = ProjectionExit::MaxIterations;
+            bool from_start = false;
+            std::array<float, 3> drift_info{0.F, 0.F, 0.F};
+            std::size_t iterations = 0;
             auto dist = squared_error(q);
             for (std::size_t i = 0; i < settings_.max_iterations and not converged(dist); ++i)
             {
                 prev = q;
                 step_in_place(q);
                 dist = squared_error(q);
+                iterations = i + 1;
 
                 const auto step_dist = squared_distance(q, prev);
                 if (step_dist.test_all_less_equal(stall))  // every lane stalled
                 {
+                    exit = ProjectionExit::Stalled;
                     break;
                 }
 
-                if (drifted(step_dist) or drifted(squared_distance(q, start)))
+                const auto d2_prev = metric_squared_distance(q, prev);
+                const auto d2_start = metric_squared_distance(q, start);
+                const bool drift_prev = settings_.drift_check_prev and drifted(d2_prev);
+                const bool drift_start = settings_.drift_check_start and drifted(d2_start);
+                if (drift_prev or drift_start)
                 {
+                    exit = ProjectionExit::Drifted;
+                    from_start = drift_start and not drift_prev;
+                    float mp = d2_prev[{0, 0}];
+                    float ms = d2_start[{0, 0}];
+                    for (auto lane = 1U; lane < rake; ++lane)
+                    {
+                        mp = std::min(mp, d2_prev[{0, lane}]);
+                        ms = std::min(ms, d2_start[{0, lane}]);
+                    }
+
+                    drift_info = {std::sqrt(threshold2), std::sqrt(mp), std::sqrt(ms)};
                     break;
                 }
             }
 
+            if (converged(dist))
+            {
+                exit = ProjectionExit::Converged;
+            }
+
+            float best = dist[{0, 0}];
+            for (auto lane = 1U; lane < rake; ++lane)
+            {
+                best = std::min(best, dist[{0, lane}]);
+            }
+
+            last_projection_ = {exit, iterations, best, drift_info[0], drift_info[1], drift_info[2], from_start};
+            {
+                // which joints of the best lane sit on a joint limit (the projection clamps to the limits)
+                std::size_t best_lane = 0;
+                for (auto lane = 1U; lane < rake; ++lane)
+                {
+                    if (dist[{0, lane}] < dist[{0, best_lane}]) { best_lane = lane; }
+                }
+
+                Block u = q;
+                Robot::descale_configuration_block(u);
+                std::uint32_t mask = 0;
+                for (auto i = 0U; i < Robot::dimension and i < 32U; ++i)
+                {
+                    const float v = u[i][{0, best_lane}];
+                    if (v <= 1e-4F or v >= 1.F - 1e-4F) { mask |= (1U << i); }
+                }
+
+                last_projection_.limit_mask = mask;
+            }
             return dist;
         }
 
         std::vector<Ptr> constraints_;
         ConstraintSettings settings_;
+        mutable ProjectionDiagnostics last_projection_;
+        bool weighted_{false};
+        std::array<float, Robot::dimension> weights2_{};
     };
 }  // namespace vamp::planning::constraint

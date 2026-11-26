@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <vector>
 #include <cstdint>
 
 namespace vamp::planning::constraint
@@ -27,6 +28,16 @@ namespace vamp::planning::constraint
         // Convergence threshold on the squared constraint-violation error.
         float tolerance = 1e-6F;
 
+        // Multiplies the step length the constrained local planner hands a steer's projection as its drift bound (the
+        // guard trips beyond 2 x step length x drift_scale).
+        float drift_scale = 1.F;
+        // Experiment: the drift check after a steer's projection uses max(step_length, drift_floor) in place of step_length, so a
+        // short step (a sample close to the node) is not held to a tiny limit. 0 (the default) is the unchanged check.
+        float drift_floor = 0.F;
+        // Experiment: if false, the previous-iterate drift check is skipped (only the from-start check remains).
+        bool drift_check_prev = true;
+        bool drift_check_start = true;
+
         // Iteration cap for a single projection.
         std::size_t max_iterations = 15;
 
@@ -37,6 +48,9 @@ namespace vamp::planning::constraint
 
         // Emit every waypoint of a projected chain from steer, not just the endpoint.
         bool emit_all_waypoints = false;
+
+        // A perturbed lane of a steer never carries the parameter t beyond the target's t (a capped target stays a cap).
+        bool clamp_parameter_to_target = false;
 
         // Multiplier on a connect loop's direct-path step budget: projection drift makes
         // constrained connects wander, so allow extra steps before giving up.
@@ -67,5 +81,11 @@ namespace vamp::planning::constraint
         // together; stacked they do. Only matters for a set of more than one constraint. Off by default, which keeps
         // the step per constraint. The method does not apply to it; it takes the joint limits by clamping.
         bool stacked = false;
+
+        // Per-joint weights of the metric the drift guards of a projection (and the constrained local planner's steer
+        // and trace) measure in, one per joint; empty means every weight is 1. A projection stops when it drifts
+        // further than twice the step it was asked to make: with weights, that distance and the step are in the same
+        // weighted metric (see TaskSpaceRRTCSettings::joint_weights).
+        std::vector<float> metric_weights;
     };
 }  // namespace vamp::planning::constraint

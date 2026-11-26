@@ -22,6 +22,7 @@
 //
 //   static constexpr bool euclidean;                       default true
 //   static constexpr std::array so3_offsets;               default empty
+//   static constexpr std::array so2_offsets;               default empty: the (cos, sin) blocks of continuous joints
 //   static auto distance(State, State) -> float;           default State::distance
 //   static auto interpolate(State, State, float) -> State; default State::interpolate
 //
@@ -240,6 +241,9 @@ namespace vamp::planning::space
 
     template <typename S>
     inline constexpr auto so3_offsets_v = robots::detail::so3_offsets<S>::value;
+
+    template <typename S>
+    inline constexpr auto so2_offsets_v = robots::detail::so2_offsets<S>::value;
 
     // True when S looks like a planning space: it has a dimension and its states are vectors of
     // that dimension.

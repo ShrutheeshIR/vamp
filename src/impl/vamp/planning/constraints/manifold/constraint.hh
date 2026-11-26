@@ -98,6 +98,14 @@ namespace vamp::planning::constraint
         // violation error vanishes, so masking would zero every row.
         virtual void extract_error_jacobian(std::size_t lane, float *err, float *jac) const noexcept = 0;
 
+        // The SIMD form of extract_error_jacobian() for a stacked solve: n_rows() error rows and the n_rows() x Robot::dimension
+        // Jacobian (row-major, one SIMD row per entry) of the last evaluate_error_jacobian() block, all lanes at once. Returns
+        // false (writing nothing) if this constraint has no such form (the segment form carries a column for t).
+        virtual auto copy_error_jacobian(FloatVector<rake, 1> * /*err*/, FloatVector<rake, 1> * /*jac*/) const noexcept -> bool
+        {
+            return false;
+        }
+
         // Error and Jacobian of one lane of q; batch callers should evaluate once and
         // extract per lane instead.
         void error_jacobian(const Block &q, std::size_t lane, float *err, float *jac) const noexcept

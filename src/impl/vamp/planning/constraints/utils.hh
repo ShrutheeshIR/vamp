@@ -1,15 +1,30 @@
 #pragma once
 
 #include <vamp/vector.hh>
+#include <vamp/robots/traits.hh>
 
 namespace vamp::planning::constraint
 {
+    // Renormalize the (cos, sin) pairs of continuous joints back onto the unit circle.
+    template <typename Robot, std::size_t rake>
+    inline void renormalize_so2(typename Robot::template ConfigurationBlock<rake> &q) noexcept
+    {
+        for (const auto offset : robots::so2_offsets_v<Robot>)
+        {
+            const auto norm = (q[offset] * q[offset] + q[offset + 1] * q[offset + 1]).sqrt();
+            q[offset] = q[offset] / norm;
+            q[offset + 1] = q[offset + 1] / norm;
+        }
+    }
+
     // Renormalize the quaternion segments of quaternion-parameterized joints back onto S^3.
     // Additive updates (gradient steps, chord interpolation) leave the sphere; dividing by
     // the norm is a valid retraction, so linear-then-renormalize is nlerp.
     template <typename Robot, std::size_t rake>
     inline void renormalize_so3(typename Robot::template ConfigurationBlock<rake> &q) noexcept
     {
+        renormalize_so2<Robot, rake>(q);
+
         if constexpr (Robot::so3_offsets.size() > 0)
         {
             for (const auto offset : Robot::so3_offsets)

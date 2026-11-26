@@ -16,6 +16,7 @@
 //   static auto distance(const Configuration &, const Configuration &) -> float;
 //   static auto interpolate(const Configuration &, const Configuration &, float t) -> Configuration;
 //   static constexpr std::array<std::size_t, N> so3_offsets;  // start index of each quaternion block
+//   static constexpr std::array<std::size_t, N> so2_offsets;  // start index of each (cos, sin) block of a continuous joint; default empty
 //
 // Robots that define none of them are Euclidean, sample the configuration cube directly, and use
 // Configuration::distance and Configuration::interpolate. The helpers below resolve each hook with
@@ -45,6 +46,18 @@ namespace vamp::robots
         struct so3_offsets<Robot, std::void_t<decltype(Robot::so3_offsets)>>
         {
             static constexpr auto value = Robot::so3_offsets;
+        };
+
+        template <typename Robot, typename = void>
+        struct so2_offsets
+        {
+            static constexpr std::array<std::size_t, 0> value{};
+        };
+
+        template <typename Robot>
+        struct so2_offsets<Robot, std::void_t<decltype(Robot::so2_offsets)>>
+        {
+            static constexpr auto value = Robot::so2_offsets;
         };
 
         template <typename Robot, typename = void>
@@ -107,6 +120,11 @@ namespace vamp::robots
     // Start index of each quaternion (SO(3)) block in the configuration; empty if there are none.
     template <typename Robot>
     inline constexpr auto so3_offsets_v = detail::so3_offsets<Robot>::value;
+
+    // Start index of each (cos, sin) block, the coordinates of a continuous (unbounded revolute) joint: a unit 2-vector kept on the
+    // circle by renormalizing, like a quaternion block on S^3. Empty if there are none.
+    template <typename Robot>
+    inline constexpr auto so2_offsets_v = detail::so2_offsets<Robot>::value;
 
     template <typename Robot>
     inline constexpr std::size_t sample_dimension_v = detail::sample_dimension<Robot>::value;

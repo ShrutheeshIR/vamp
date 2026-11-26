@@ -115,6 +115,21 @@ namespace vamp::planning::constraint
             }
         }
 
+        auto copy_error_jacobian(Row *err, Row *jac) const noexcept -> bool final
+        {
+            for (auto i = 0U; i < err_size; ++i)
+            {
+                err[i] = solve.err[i];
+            }
+
+            for (auto i = 0U; i < jac_size; ++i)
+            {
+                jac[i] = solve.jac[i];
+            }
+
+            return true;
+        }
+
     private:
         void evaluate(const Block &q) const noexcept
         {
