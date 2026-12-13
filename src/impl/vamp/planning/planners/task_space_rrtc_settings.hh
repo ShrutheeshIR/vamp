@@ -102,6 +102,14 @@ namespace vamp::planning
         float base_step_min = 0.F;
         float base_step_max = 0.F;
 
+        // Off by default (0): the per-node base radius. With base_step_grow > 1 (needs the own base step and base_step_joints),
+        // each node keeps its own radius r, starting at base_step_min (r0). An exploration step from the node samples its base
+        // xy uniformly in the disk of radius r. The radius is multiplied by base_step_grow (capped at base_step_max) when the
+        // step's projection fails (NoLaneProjected). A failed grow step is not added to the tree; the node's radius is kept on success.
+        float base_step_grow = 0.F;
+        // The joints of the planar base's x and y for the per-node radius (indices into the state). Needed with base_step_grow.
+        std::vector<std::size_t> base_step_joints;
+
         // For planning in a CurveSpace (the Python task_space_rrtc_curve): after a solve, insert states until consecutive
         // ones are at most this far apart in the joints (infinity norm, rad), each interpolated in (q, t), projected back
         // onto every constraint of the manifold (the curves of every end-effector, and a center-of-mass constraint if there

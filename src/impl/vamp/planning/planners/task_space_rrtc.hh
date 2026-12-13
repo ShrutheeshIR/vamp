@@ -100,6 +100,10 @@ namespace vamp::planning
                 thinning ? settings.max_samples * static_cast<std::size_t>(std::ceil(2.F / settings.walk_keep_fraction))
                          : settings.max_samples;
             std::vector<float> radii(capacity + 1, std::numeric_limits<float>::max());
+            // per-node base radius (base_step_grow): starts at r0 = base_step_min for every node, grows on failed steps
+            const bool adaptive_base_enabled = settings.base_step_grow > 1.F and settings.base_step_max > 0.F and
+                                               settings.base_step_joints.size() == 2;
+            std::vector<float> base_r(adaptive_base_enabled ? capacity + 1 : 0, std::max(settings.base_step_min, 1e-4F));
             std::array<std::size_t, 4> proj_exit{};   // diagnostics: how the projection ended in steers that failed with NoLaneProjected (Converged, MaxIterations, Stalled, Drifted)
             std::array<std::size_t, 9> proj_err{};    // and sqrt(best squared error) of those: log bins <1e-3,3e-3,0.01,0.03,0.1,0.3,1,3,>=3
             std::array<std::size_t, 2> drift_kind{};   // diagnostics: Drifted projections that tripped on the move from the previous iterate / from the start
@@ -723,6 +727,8 @@ namespace vamp::planning
                     }
                 }
 
+                bool adaptive_base = false;   // this step's base xy was sampled in the node's disk of radius adaptive_r
+                float adaptive_r = 0.F;
                 if constexpr (Traits::extra > 0)
                 {
                     if (settings.t_step_cap > 0.F)
@@ -760,7 +766,20 @@ namespace vamp::planning
                             target_array[j] = fixed(j) ? node_array[j] : node_array[j] + (target_array[j] - node_array[j]) * fraction;
                         }
 
-                        if (own_base_step)
+                        if (own_base_step and adaptive_base_enabled)
+                        {
+                            // per-node radius: the base xy uniform in the disk of radius r around the node's base xy
+                            adaptive_base = true;
+                            adaptive_r = base_r[nearest_index];
+                            const float len = adaptive_r * std::sqrt(xorshift01(base_state));
+                            const float angle = 6.2831853F * xorshift01(base_state);
+                            for (auto k = 0U; k < 2; ++k)
+                            {
+                                const std::size_t j = settings.base_step_joints[k];
+                                target_array[j] = node_array[j] + len * (k == 0 ? std::cos(angle) : std::sin(angle));
+                            }
+                        }
+                        else if (own_base_step)
                         {
                             // a step of the base of its own: random direction, length log-uniform in [base_step_min, base_step_max]
                             const float lo_len = std::max(settings.base_step_min, 1e-4F);
@@ -794,6 +813,19 @@ namespace vamp::planning
                         environment);
                 }();
                 explore_failures[failure_index(extension)]++;
+                if (adaptive_base)
+                {
+                    // per-node base radius: a failed projection grows the node's radius (below the cap) and the step is not added
+                    const bool grow_failed = extension.status == SteerStatus::Trapped or extension.status == SteerStatus::Rejected;
+                    if constexpr (LocalPlanner::projecting)
+                    {
+                        if (grow_failed and static_cast<std::size_t>(lp.diagnostics().failure) == 2 and adaptive_r < settings.base_step_max)
+                        {
+                            base_r[nearest_index] = std::min(adaptive_r * settings.base_step_grow, settings.base_step_max);
+                            return std::nullopt;
+                        }
+                    }
+                }
                 if constexpr (LocalPlanner::projecting)
                 {
                     if (static_cast<std::size_t>(lp.diagnostics().failure) == 0 and extension.status != SteerStatus::Trapped and
