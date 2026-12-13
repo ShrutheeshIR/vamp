@@ -53,7 +53,8 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("interpolate_step", &vp::TaskSpaceRRTCSettings::interpolate_step)
         .def_rw("monotone_t", &vp::TaskSpaceRRTCSettings::monotone_t)
         .def_rw("joint_weights", &vp::TaskSpaceRRTCSettings::joint_weights)
-        .def_rw("walk_by_parameter", &vp::TaskSpaceRRTCSettings::walk_by_parameter);
+        .def_rw("walk_by_parameter", &vp::TaskSpaceRRTCSettings::walk_by_parameter)
+        .def_rw("walk_advance_t_only", &vp::TaskSpaceRRTCSettings::walk_advance_t_only);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())

@@ -133,5 +133,9 @@ namespace vamp::planning
         // first move away from their final pose, the error rises along the curve and the default rule stops the walk
         // there, though every step along the curve is progress. Off by default (the error rule).
         bool walk_by_parameter = false;
+
+        // For a Space with a curve parameter t: the goal walk takes its step in t alone, the joints stay at the current
+        // node's values. Off by default (the joint step as before).
+        bool walk_advance_t_only = false;
     };
 }  // namespace vamp::planning

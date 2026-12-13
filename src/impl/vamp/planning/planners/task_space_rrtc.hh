@@ -332,17 +332,19 @@ namespace vamp::planning
                         break;
                     }
 
-                    // The kernel cache holds the Jacobian at `block`: take the LM step from it.
-                    Block proposed = block;
-                    region.step_in_place(proposed);
-                    // std::cout << "Step " << step << ": error = " << error << ", proposed = " << proposed << std::endl;
-
                     Lane next = q;
                     float norm2 = 0.F;
-                    for (auto j = 0U; j < ambient_dimension; ++j)
+                    if (not(Traits::extra > 0 and settings.walk_advance_t_only))
                     {
-                        next[j] = proposed[{j, 0}] - q[j];
-                        norm2 += next[j] * next[j] * joint_weight2[j];
+                        // The kernel cache holds the Jacobian at `block`: take the LM step from it.
+                        Block proposed = block;
+                        region.step_in_place(proposed);
+                        // std::cout << "Step " << step << ": error = " << error << ", proposed = " << proposed << std::endl;
+                        for (auto j = 0U; j < ambient_dimension; ++j)
+                        {
+                            next[j] = proposed[{j, 0}] - q[j];
+                            norm2 += next[j] * next[j] * joint_weight2[j];
+                        }
                     }
 
                     // The step heads for (the region's LM point, the end of the curve): t is carried toward 1 along with
@@ -362,9 +364,12 @@ namespace vamp::planning
                     }
 
                     const float clamp = std::min(1.F, walk_range / norm);
-                    for (auto j = 0U; j < ambient_dimension; ++j)
+                    if (not(Traits::extra > 0 and settings.walk_advance_t_only))
                     {
-                        next[j] = q[j] + next[j] * clamp;
+                        for (auto j = 0U; j < ambient_dimension; ++j)
+                        {
+                            next[j] = q[j] + next[j] * clamp;
+                        }
                     }
 
                     if constexpr (Traits::extra > 0)
