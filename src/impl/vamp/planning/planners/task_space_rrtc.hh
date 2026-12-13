@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
 #include <chrono>
@@ -100,6 +101,11 @@ namespace vamp::planning
                 thinning ? settings.max_samples * static_cast<std::size_t>(std::ceil(2.F / settings.walk_keep_fraction))
                          : settings.max_samples;
             std::vector<float> radii(capacity + 1, std::numeric_limits<float>::max());
+            // per-node base radius (base_step_grow): starts at r0 = base_step_min for every node, grows on failed steps
+            const bool adaptive_base_enabled = settings.base_step_grow > 1.F and settings.base_step_max > 0.F and
+                                               settings.base_step_joints.size() == 2;
+            std::vector<float> base_r(adaptive_base_enabled ? capacity + 1 : 0, std::max(settings.base_step_min, 1e-4F));
+            std::size_t grow_projection = 0;   // diagnostics: radius grown after a projection failure
             std::array<std::size_t, 4> proj_exit{};   // diagnostics: how the projection ended in steers that failed with NoLaneProjected (Converged, MaxIterations, Stalled, Drifted)
             std::array<std::size_t, 9> proj_err{};    // and sqrt(best squared error) of those: log bins <1e-3,3e-3,0.01,0.03,0.1,0.3,1,3,>=3
             std::array<std::size_t, 2> drift_kind{};   // diagnostics: Drifted projections that tripped on the move from the previous iterate / from the start
@@ -119,7 +125,7 @@ namespace vamp::planning
             std::array<std::array<std::size_t, 12>, 2> fail_mode{};   // explore outcomes by SteerFailure (11 ok), per attempt kind
             std::array<std::array<std::size_t, 5>, 2> drift_step{};   // step length at Drift failures, per attempt kind: <1/32,<0.1,<0.3,<range,>=range
             std::size_t frontier_index = 0;       // the node with the highest t so far
-            std::size_t walks_total = 0, walks_past = 0, walks_cap = 0;  // walks run, ended with t past the frontier at their start, used all max_greedy_steps attempts
+            std::size_t walks_total = 0, walks_past = 0, walks_cap = 0, walks_ok = 0;   // walks_ok: walks with at least one accepted step  // walks run, ended with t past the frontier at their start, used all max_greedy_steps attempts
             std::array<std::size_t, 8> walk_gap{}, walk_gap_past{};      // (frontier t at start) - (start node t), same bins as pick_gap; and those that passed the frontier
             std::array<std::size_t, 8> pick_gap{};    // diagnostics: (highest t in the tree) - (t of the picked node); log bins <1e-3,3e-3,.01,.03,.1,.3,.6,>=.6
             float t_front = 0.F;                      // the highest t of any node so far
@@ -140,11 +146,22 @@ namespace vamp::planning
                 joint_weight2[j] = joint_weight[j] * joint_weight[j];
             }
 
+            // the nearest-neighbor metric (settings.nn_joint_weights, one entry per joint): the band pick and the tree's nearest.
+            // Empty = joint_weights, so the default planner is unchanged.
+            const bool nn_weighted = Traits::extra > 0 and settings.nn_joint_weights.size() == static_cast<std::size_t>(ambient_dimension);
+            std::array<float, ambient_dimension> nn_weight;
+            std::array<float, ambient_dimension> nn_weight2;
+            for (auto j = 0U; j < ambient_dimension; ++j)
+            {
+                nn_weight[j] = nn_weighted ? settings.nn_joint_weights[j] : joint_weight[j];
+                nn_weight2[j] = nn_weight[j] * nn_weight[j];
+            }
+
             if constexpr (Traits::extra > 0)
             {
-                if (weighted_joints)
+                if (weighted_joints or nn_weighted)
                 {
-                    tree.set_joint_weights(joint_weight.data());
+                    tree.set_joint_weights(nn_weight.data());
                 }
             }
 
@@ -202,6 +219,90 @@ namespace vamp::planning
             static constexpr std::size_t bw_nb = 1000;
             std::vector<std::vector<std::size_t>> bw_bins(settings.band_r0 > 0.F ? bw_nb : 0);
             const auto bw_bin_of = [](float t) { return std::min<std::size_t>(bw_nb - 1, static_cast<std::size_t>(std::max(0.F, t) * static_cast<float>(bw_nb))); };
+            // Timing (TaskSpaceRRTCSettings::joint_speed): the arrival time tau of every node, the offset of the nodes being
+            // added (time_offset), the offset drawn for the iteration's frontier attempt (shared_offset, reused by its nearest
+            // attempt), and the rejections of nodes the robot cannot reach in time.
+            const bool timed = not settings.joint_speed.empty();
+            std::vector<float> times(timed ? capacity : 0, 0.F);
+            float time_offset = 0.F;
+            float shared_offset = 0.F;
+            bool time_in_walk = false;  // diagnostics: the offset in use belongs to a goal-directed walk
+            double late_sum = 0.;       // diagnostics: sum and count of the lateness (tau - due) of the nodes added since the last report
+            std::size_t late_n = 0;
+            std::uint32_t tau_state = settings.time_seed;
+            std::size_t time_rejects = 0;
+            // Timed diagnostics (appended at the end of result.size): nodes refused because the parent cannot reach their window,
+            // nodes whose arrival was clamped up to the earliest reachable time, and the refused nodes by the ratio of their
+            // travel to the time the window still allows (bins: <= 0 s, < 1x, < 2x, < 5x, >= 5x)
+            std::size_t time_clamped = 0;
+            std::array<std::size_t, 5> time_refused_ratio{};
+            float time_last_front = -1.F;   // the frontier's t when the offset range last reset
+            std::size_t time_stall = 0;     // iterations since the frontier's t last advanced
+            float time_w = 0.F;             // the current half width of the offset range
+            constexpr auto so2 = robots::so2_offsets_v<Robot>;
+            const auto is_so2_cos = [&](std::size_t j) { return std::find(so2.begin(), so2.end(), j) != so2.end(); };
+            const auto is_so2_sin = [&](std::size_t j)
+            { return j > 0 and std::find(so2.begin(), so2.end(), j - 1) != so2.end(); };
+            // The schedule's time at curve parameter t (piecewise linear through the knots)
+            const auto due_at = [&](float t) -> float
+            {
+                const auto &x = settings.due_t;
+                const auto &y = settings.due_s;
+                if (t <= x.front()) { return y.front(); }
+                if (t >= x.back()) { return y.back(); }
+                const auto k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                const float w = (t - x[k - 1]) / (x[k] - x[k - 1]);
+                return y[k - 1] + w * (y[k] - y[k - 1]);
+            };
+            // The time the robot needs from configuration a to b: the largest joint travel over its speed limit (a yaw is the
+            // angle between its (cos, sin) pair), with the margin
+            const auto travel_time = [&](const auto &a, const auto &b) -> float
+            {
+                float worst = 0.F;
+                for (auto j = 0U; j < ambient_dimension; ++j)
+                {
+                    const float v = settings.joint_speed[j];
+                    if (is_so2_sin(j) or v <= 0.F) { continue; }
+                    float d = 0.F;
+                    if (is_so2_cos(j))
+                    {
+                        d = std::abs(std::remainder(std::atan2(b[j + 1], b[j]) - std::atan2(a[j + 1], a[j]), 6.2831853F));
+                    }
+                    else
+                    {
+                        d = std::abs(b[j] - a[j]);
+                    }
+
+                    worst = std::max(worst, d / v);
+                }
+
+                return worst * (1.F + settings.time_margin);
+            };
+            // diagnostics: the joint whose travel sets the time (the largest joint travel over its limit)
+            const auto travel_joint = [&](const auto &a, const auto &b) -> std::size_t
+            {
+                float worst = -1.F;
+                std::size_t arg = 0;
+                for (auto j = 0U; j < ambient_dimension; ++j)
+                {
+                    const float v = settings.joint_speed[j];
+                    if (is_so2_sin(j) or v <= 0.F) { continue; }
+                    float d = 0.F;
+                    if (is_so2_cos(j))
+                    {
+                        d = std::abs(std::remainder(std::atan2(b[j + 1], b[j]) - std::atan2(a[j + 1], a[j]), 6.2831853F));
+                    }
+                    else
+                    {
+                        d = std::abs(b[j] - a[j]);
+                    }
+
+                    if (d / v > worst) { worst = d / v; arg = j; }
+                }
+
+                return arg;
+            };
+
             float bw_radius = settings.band_r0, bw_last_front = -1.F;
             std::size_t bw_stall = 0, bw_picks = 0, bw_whole = 0, bw_nocand = 0;
             std::uint32_t bw_state = 2463534242U;
@@ -217,11 +318,118 @@ namespace vamp::planning
             };
             const auto tree_nearest = [&](const float *q) -> std::optional<std::pair<std::size_t, float>>
             { return tree.nearest(q); };
+            // diagnostics (time_log): the planar base x, y of the last exploration step's sampled target, read by the refused-edge log
+            float sampled_base_xy[2] = {0.F, 0.F};
+            // diagnostics (time_log): how many refused non-walk full configurations have been printed (TIMELOGQ, first 5000)
+            std::size_t refused_full_logged = 0;
+            // lineage retry (opt-in): set when the last add_node call was refused by the time window; counters for the log
+            bool time_refused_last = false;
+            std::size_t reparent_tried = 0;
+            std::size_t reparent_ok = 0;
             const auto add_node = [&](const Configuration &c, std::size_t parent) -> std::optional<std::size_t>
             {
+                time_refused_last = false;
                 if (free_index >= capacity or (not deferring and tree_count >= settings.max_samples))
                 {
                     return std::nullopt;
+                }
+
+                // A timed node gets tau = due(t) + time_offset, and is refused (cutting its chain, as a collision does) when the
+                // robot cannot travel from the parent in tau - tau_parent. The root's tau is the schedule's at its t.
+                float tau = 0.F;
+                bool clamped_now = false;
+                if (timed)
+                {
+                    const auto c_array = c.to_array();
+                    if (free_index == 0)
+                    {
+                        tau = due_at(c_array[ambient_dimension]);
+                    }
+                    else
+                    {
+                        const float due_c = due_at(c_array[ambient_dimension]);
+                        tau = due_c + time_offset;
+                        const auto p_array = Configuration(buffer_index(parent)).to_array();
+                        if (settings.walk_travel_arrival and time_in_walk)
+                        {
+                            // walk node: the earlier of the offset-based time and the parent's time plus travel, never below the
+                            // window's lower edge (due - time_tol)
+                            const float travel_w = travel_time(p_array, c_array);
+                            tau = std::max(due_c - settings.time_tol, std::min(tau, times[parent] + travel_w));
+                        }
+                        // clamp the arrival to the earliest time the parent can reach (never before the parent's time plus the
+                        // travel); refused only when that time is beyond the window
+                        const float earliest = times[parent] + travel_time(p_array, c_array);
+                        if (tau < earliest)
+                        {
+                            const float clamp_limit = settings.time_clamp_limit < 0.F ? settings.time_tol : settings.time_clamp_limit;
+                            if (earliest - due_c > clamp_limit)
+                            {
+                                time_rejects++;
+                                const float window_end = due_c + settings.time_tol - times[parent];
+                                const float travel = earliest - times[parent];
+                                const std::size_t bin = window_end <= 0.F ? 0 : (travel < window_end ? 1 : (travel < 2.F * window_end ? 2 : (travel < 5.F * window_end ? 3 : 4)));
+                                time_refused_ratio[bin]++;
+                                if (settings.time_log)
+                                {
+                                    const float t_p = buffer_index(parent)[ambient_dimension];
+                                    const float due_p = due_at(t_p);
+                                    std::fprintf(stderr,
+                                                 "TIMELOG refused t_parent=%.6f L_p=%.6f gap=%.6f travel=%.6f t_child=%.6f walk=%d joint=%zu offset=%.6f iter=%zu mode=%zu\n",
+                                                 static_cast<double>(t_p), static_cast<double>(times[parent] - due_p),
+                                                 static_cast<double>(due_c - due_p), static_cast<double>(travel),
+                                                 static_cast<double>(c_array[ambient_dimension]), time_in_walk ? 1 : 0,
+                                                 travel_joint(p_array, c_array), static_cast<double>(time_offset), iter, cur_mode);
+                                    if (settings.base_step_joints.size() == 2)
+                                    {
+                                        std::fprintf(stderr,
+                                                     "TIMELOGXY refused walk=%d parent=%.6f,%.6f cand=%.6f,%.6f sampled=%.6f,%.6f t_child=%.6f\n",
+                                                     time_in_walk ? 1 : 0, static_cast<double>(p_array[0]), static_cast<double>(p_array[1]),
+                                                     static_cast<double>(c_array[0]), static_cast<double>(c_array[1]),
+                                                     static_cast<double>(sampled_base_xy[0]), static_cast<double>(sampled_base_xy[1]),
+                                                     static_cast<double>(c_array[ambient_dimension]));
+                                        // diagnostic for the wrist-refusal viewer: every early NN refusal (parent late by <= -0.01) whose binding
+                                        // joint is a wrist (16 = left arm 7, 23 = right arm 7), in every iteration
+                                        const std::size_t binding_joint = travel_joint(p_array, c_array);
+                                        const bool wrist_case = cur_mode == 0 and (binding_joint == 16 or binding_joint == 23) and
+                                                                times[parent] - due_p <= -0.01F;
+                                        const bool in_dump_window = settings.tree_dump_iter > 0 and iter + 1000 >= settings.tree_dump_iter and iter < settings.tree_dump_iter;
+                                        if (not time_in_walk and (refused_full_logged < 5000 or wrist_case or in_dump_window))
+                                        {
+                                            refused_full_logged++;
+                                            std::fprintf(stderr, "TIMELOGQ refused k=%zu iter=%zu mode=%zu joint=%zu late=%.6f pidx=%zu tsize=%zu parent", refused_full_logged, iter, cur_mode,
+                                                         binding_joint, static_cast<double>(times[parent] - due_p), static_cast<std::size_t>(parent), free_index);
+                                            for (auto j = 0U; j < ambient_dimension; ++j) { std::fprintf(stderr, " %.6f", static_cast<double>(p_array[j])); }
+                                            std::fprintf(stderr, " cand");
+                                            for (auto j = 0U; j < ambient_dimension; ++j) { std::fprintf(stderr, " %.6f", static_cast<double>(c_array[j])); }
+                                            std::fprintf(stderr, "\n");
+                                        }
+                                    }
+                                }
+
+                                time_refused_last = true;
+                                return std::nullopt;
+                            }
+
+                            if (not settings.time_clamp)
+                            {
+                                time_rejects++;
+                                if (settings.time_log)
+                                {
+                                    std::fprintf(stderr, "TIMELOG noclamp_refused t_child=%.6f realized=%.6f\n",
+                                                 static_cast<double>(c_array[ambient_dimension]),
+                                                 static_cast<double>(earliest - due_c));
+                                }
+
+                                time_refused_last = true;
+                                return std::nullopt;
+                            }
+
+                            time_clamped++;
+                            clamped_now = true;
+                            tau = earliest;
+                        }
+                    }
                 }
 
                 float *ptr = buffer_index(free_index);
@@ -237,11 +445,36 @@ namespace vamp::planning
                 }
 
                 parents[free_index] = (free_index == 0) ? 0 : parent;
+                if (timed)
+                {
+                    times[free_index] = tau;
+                    late_sum += static_cast<double>(tau - due_at(c.to_array()[ambient_dimension]));
+                    late_n++;
+                    if (settings.time_log and free_index > 0)
+                    {
+                        const float t_c = c.to_array()[ambient_dimension];
+                        const auto p_acc = Configuration(buffer_index(parent)).to_array();
+                        const float t_p_acc = buffer_index(parent)[ambient_dimension];
+                        const float due_p_acc = due_at(t_p_acc);
+                        std::fprintf(stderr, "TIMELOG accepted offset=%.6f realized=%.6f clamped=%d t_child=%.6f walk=%d joint=%zu travel=%.6f parent_late=%.6f gap=%.6f iter=%zu mode=%zu\n",
+                                     static_cast<double>(time_offset), static_cast<double>(tau - due_at(t_c)),
+                                     clamped_now ? 1 : 0, static_cast<double>(t_c), time_in_walk ? 1 : 0,
+                                     travel_joint(p_acc, c.to_array()),
+                                     static_cast<double>(travel_time(p_acc, c.to_array())),
+                                     static_cast<double>(times[parent] - due_p_acc), static_cast<double>(due_at(t_c) - due_p_acc), iter, cur_mode);
+                    }
+                }
+
                 if constexpr (Traits::extra > 0)
                 {
                     if (ptr[ambient_dimension] > t_front or free_index == 0)
                     {
                         t_front = ptr[ambient_dimension];
+                        frontier_index = free_index;
+                    }
+                    else if (timed and std::abs(ptr[ambient_dimension] - t_front) <= 1e-4F and tau < times[frontier_index])
+                    {
+                        // timed: among nodes at the highest t, the one reached earliest (the most slack for its children)
                         frontier_index = free_index;
                     }
                 }
@@ -339,7 +572,6 @@ namespace vamp::planning
                         // The kernel cache holds the Jacobian at `block`: take the LM step from it.
                         Block proposed = block;
                         region.step_in_place(proposed);
-                        // std::cout << "Step " << step << ": error = " << error << ", proposed = " << proposed << std::endl;
                         for (auto j = 0U; j < ambient_dimension; ++j)
                         {
                             next[j] = proposed[{j, 0}] - q[j];
@@ -493,11 +725,19 @@ namespace vamp::planning
             {
                 const float front0 = t_front;
                 const std::size_t steps0 = walk_steps;
+                const std::size_t ok0 = walk_failures[11];   // accepted walk steps before this walk
                 const float gap = front0 - buffer_index(node)[ambient_dimension];
                 if (thinning)
                 {
                     deferring = true;
                     pending.clear();
+                }
+
+                // timed: the walk keeps the offset of the node it starts from (a fixed lag behind or ahead of the schedule)
+                if (timed)
+                {
+                    time_offset = times[node] - due_at(buffer_index(node)[ambient_dimension]);
+                    time_in_walk = true;
                 }
 
                 walk_impl(node);
@@ -521,6 +761,7 @@ namespace vamp::planning
                 }
 
                 walks_total++;
+                if (walk_failures[11] > ok0) { walks_ok++; }
                 static constexpr std::array<float, 7> wedges{1e-3F, 3e-3F, 0.01F, 0.03F, 0.1F, 0.3F, 0.6F};
                 std::size_t wb = 7;
                 for (std::size_t e = 0; e < 7; ++e) { if (gap < wedges[e]) { wb = e; break; } }
@@ -544,6 +785,19 @@ namespace vamp::planning
                 if (mode == 0)
                 {
                     shared_sample.reset();
+                }
+
+                // timed: one offset in [-time_tol, time_tol] per iteration, drawn with the sample and shared like it
+                if (timed)
+                {
+                    if (not reuse)
+                    {
+                        const float u = xorshift01(tau_state);
+                        shared_offset = std::min(-settings.time_tol + time_w * u, settings.time_offset_cap);
+                    }
+
+                    time_offset = shared_offset;
+                    time_in_walk = false;
                 }
 
                 if constexpr (LocalPlanner::projecting)
@@ -577,7 +831,7 @@ namespace vamp::planning
                         for (auto j = 0U; j < ambient_dimension; ++j)
                         {
                             const float diff = sample_array[j] - node[j];
-                            d2 += diff * diff * joint_weight2[j];
+                            d2 += diff * diff * nn_weight2[j];
                         }
 
                         return d2;
@@ -592,13 +846,37 @@ namespace vamp::planning
                         bw_cum.push_back(total);
                     }
 
+                    // timed + nn_nonearly_penalty: the factor on a node's squared distance when its parent is not early by the schedule
+                    const auto penalty_of = [&](std::size_t idx) -> float
+                    {
+                        if (not timed or settings.nn_nonearly_penalty == 1.F) { return 1.F; }
+                        const float late = times[idx] - due_at(buffer_index(idx)[ambient_dimension]);
+                        return late <= -0.01F ? 1.F : settings.nn_nonearly_penalty;
+                    };
+                    // timed + nn_late_gate (lineage experiment): a candidate whose parent is late by more than the gate is skipped; the
+                    // frontier stays the fallback when no candidate passes
+                    const auto gated_out = [&](std::size_t idx)
+                    {
+                        return timed and settings.nn_late_gate < 1e29F and
+                               times[idx] - due_at(buffer_index(idx)[ambient_dimension]) > settings.nn_late_gate;
+                    };
                     std::size_t best_i = frontier_index;
                     float best = dist2(frontier_index);
+                    float best_score = gated_out(frontier_index) ? 1e30F : best * penalty_of(frontier_index);
+                    // diagnostic: the runner-up (sentinel 1e30 until a second candidate is considered)
+                    std::size_t second_i = frontier_index;
+                    float second = 1e30F;
                     const auto consider = [&](std::size_t idx)
                     {
                         if (buffer_index(idx)[ambient_dimension] < tlo) { return; }
+                        if (gated_out(idx)) { return; }
                         const float d2 = dist2(idx);
-                        if (d2 < best) { best = d2; best_i = idx; }
+                        const float score = d2 * penalty_of(idx);
+                        if (score < best_score)
+                        {
+                            second = best; second_i = best_i; best = d2; best_i = idx; best_score = score;
+                        }
+                        else if (d2 < second) { second = d2; second_i = idx; }
                     };
                     if (total == 0)
                     {
@@ -609,6 +887,23 @@ namespace vamp::planning
                         for (std::size_t b = b_hi + 1; b-- > b_lo;)
                         {
                             for (const auto idx : bw_bins[b]) { consider(idx); }
+                        }
+                    }
+                    else if (settings.band_bin_uniform)
+                    {
+                        std::vector<std::size_t> nonempty;
+                        nonempty.reserve(b_hi - b_lo + 1);
+                        for (std::size_t b = b_hi + 1; b-- > b_lo;)
+                        {
+                            if (not bw_bins[b].empty()) { nonempty.push_back(b); }
+                        }
+                        const std::size_t nb = nonempty.size();
+                        for (std::size_t c = 0; c < settings.band_cands and nb > 0; ++c)
+                        {
+                            const std::size_t b = nonempty[static_cast<std::size_t>(xorshift01(bw_state) * static_cast<float>(nb)) % nb];
+                            const auto &bin = bw_bins[b];
+                            const std::size_t off = static_cast<std::size_t>(xorshift01(bw_state) * static_cast<float>(bin.size())) % bin.size();
+                            consider(bin[off]);
                         }
                     }
                     else
@@ -622,20 +917,87 @@ namespace vamp::planning
                         }
                     }
 
+                    if (settings.nn_late_gate < 1e29F and total > 0 and best_score >= 1e30F)
+                    {
+                        return std::nullopt;  // the gate rejected every candidate in the window: skip this iteration
+                    }
                     nearest_index = best_i;
                     nearest_distance = std::sqrt(best);
                     bw_picks++;
+                    if (settings.time_log)
+                    {
+                        // diagnostic (this run): the NN choice in every iteration. The metric's split into the base (x, y, yaw:
+                        // state indices 0-3) and torso + arms (4 and up), for the chosen node and the runner-up, with the sample and the chosen node
+                        const auto split = [&](std::size_t idx, float &base_part, float &arm_part)
+                        {
+                            const float *node = buffer_index(idx);
+                            base_part = 0.F;
+                            arm_part = 0.F;
+                            for (auto j = 0U; j < ambient_dimension; ++j)
+                            {
+                                const float diff = sample_array[j] - node[j];
+                                (j < 4 ? base_part : arm_part) += diff * diff * nn_weight2[j];
+                            }
+                        };
+                        float b_best = 0.F, a_best = 0.F, b_second = 0.F, a_second = 0.F;
+                        split(best_i, b_best, a_best);
+                        split(second_i, b_second, a_second);
+                        std::fprintf(stderr,
+                                     "TIMELOGNN iter=%zu total=%zu subsampled=%d band_R=%.6f t_front=%.6f best_t=%.6f best_d=%.6f best_base=%.6f best_arm=%.6f "
+                                     "second_t=%.6f second_d=%.6f second_base=%.6f second_arm=%.6f\n",
+                                     iter, total, total > settings.band_cands ? 1 : 0, static_cast<double>(bw_radius), static_cast<double>(t_front),
+                                     static_cast<double>(buffer_index(best_i)[ambient_dimension]), static_cast<double>(std::sqrt(best)),
+                                     static_cast<double>(std::sqrt(b_best)), static_cast<double>(std::sqrt(a_best)),
+                                     static_cast<double>(buffer_index(second_i)[ambient_dimension]), static_cast<double>(std::sqrt(second)),
+                                     static_cast<double>(std::sqrt(b_second)), static_cast<double>(std::sqrt(a_second)));
+                        std::fprintf(stderr, "TIMELOGNNS sample");
+                        for (auto j = 0U; j < ambient_dimension; ++j) { std::fprintf(stderr, " %.6f", static_cast<double>(sample_array[j])); }
+                        std::fprintf(stderr, " t=%.6f\nTIMELOGNNS best", static_cast<double>(sample_array[ambient_dimension]));
+                        for (auto j = 0U; j < ambient_dimension; ++j) { std::fprintf(stderr, " %.6f", static_cast<double>(buffer_index(best_i)[j])); }
+                        std::fprintf(stderr, " t=%.6f\n", static_cast<double>(buffer_index(best_i)[ambient_dimension]));
+                    }
                 }
                 else if (mode == 0)
                 {
-                    auto nearest = tree_nearest(sample_array.data());
-                    if (not nearest)
+                    if (timed and settings.nn_late_gate < 1e29F)
                     {
-                        return std::nullopt;
-                    }
+                        // lineage experiment (dirty): plain nearest over all nodes, skipping parents late by more than the gate; when
+                        // no node passes, the iteration is skipped (no frontier fallback)
+                        const auto d2_of = [&](std::size_t idx)
+                        {
+                            const float *node = buffer_index(idx);
+                            float d2 = 0.F;
+                            for (auto j = 0U; j < ambient_dimension; ++j)
+                            {
+                                const float diff = sample_array[j] - node[j];
+                                d2 += diff * diff * nn_weight2[j];
+                            }
 
-                    nearest_index = nearest->first;
-                    nearest_distance = nearest->second;
+                            return d2;
+                        };
+                        float best_d2 = 1e30F;
+                        std::size_t gi = frontier_index;
+                        for (std::size_t idx = 0; idx < free_index; ++idx)
+                        {
+                            if (times[idx] - due_at(buffer_index(idx)[ambient_dimension]) > settings.nn_late_gate) { continue; }
+                            const float d2 = d2_of(idx);
+                            if (d2 < best_d2) { best_d2 = d2; gi = idx; }
+                        }
+                        if (best_d2 >= 1e29F) { return std::nullopt; }  // the gate rejected every node: skip this iteration
+                        nearest_index = gi;
+                        nearest_distance = std::sqrt(best_d2);
+                    }
+                    else
+                    {
+                        auto nearest = tree_nearest(sample_array.data());
+                        if (not nearest)
+                        {
+                            return std::nullopt;
+                        }
+
+                        nearest_index = nearest->first;
+                        nearest_distance = nearest->second;
+                    }
                 }
 
                 if (settings.dynamic_domain and radii[nearest_index] < nearest_distance)
@@ -685,7 +1047,8 @@ namespace vamp::planning
                         return std::sqrt(d2 + dt * dt);
                     };
 
-                    if (separate_nn_weight)
+                    // the step is measured in the run's metric: the NN metric (nn_weighted) may differ from it
+                    if (separate_nn_weight or nn_weighted)
                     {
                         target_distance = step_distance(sample);
                     }
@@ -697,7 +1060,7 @@ namespace vamp::planning
                         if (Space::parameter(sample) < t_nearest)
                         {
                             target = Space::make_state(Space::to_ambient(sample), t_nearest);
-                            if (separate_nn_weight)
+                            if (separate_nn_weight or nn_weighted)
                             {
                                 target_distance = step_distance(target);
                             }
@@ -723,6 +1086,8 @@ namespace vamp::planning
                     }
                 }
 
+                bool adaptive_base = false;   // this step's base xy was sampled in the node's disk of radius adaptive_r
+                float adaptive_r = 0.F;
                 if constexpr (Traits::extra > 0)
                 {
                     if (settings.t_step_cap > 0.F)
@@ -731,8 +1096,13 @@ namespace vamp::planning
                         const auto node_array = Configuration(buffer_index(nearest_index)).to_array();
                         auto target_array = target.to_array();
                         const bool own_base_step = settings.base_step_max > 0.F;
+                        const auto is_base = [&](std::size_t j)
+                        {
+                            if (settings.base_step_joints.empty()) { return joint_weight[j] < 0.5F; }
+                            return std::find(settings.base_step_joints.begin(), settings.base_step_joints.end(), j) != settings.base_step_joints.end();
+                        };
                         const auto fixed = [&](std::size_t j)
-                        { return own_base_step and joint_weight[j] < 0.5F; };
+                        { return own_base_step and is_base(j); };
                         float d2 = 0.F;
                         for (auto j = 0U; j < ambient_dimension; ++j)
                         {
@@ -757,10 +1127,24 @@ namespace vamp::planning
                         }
                         for (auto j = 0U; j < ambient_dimension; ++j)
                         {
-                            target_array[j] = fixed(j) ? node_array[j] : node_array[j] + (target_array[j] - node_array[j]) * fraction;
+                            if (fixed(j)) { target_array[j] = node_array[j]; continue; }
+                            target_array[j] = node_array[j] + (target_array[j] - node_array[j]) * fraction;
                         }
 
-                        if (own_base_step)
+                        if (own_base_step and adaptive_base_enabled)
+                        {
+                            // per-node radius: the base xy uniform in the disk of radius r around the node's base xy
+                            adaptive_base = true;
+                            adaptive_r = base_r[nearest_index];
+                            const float len = adaptive_r * std::sqrt(xorshift01(base_state));
+                            const float angle = 6.2831853F * xorshift01(base_state);
+                            for (auto k = 0U; k < 2; ++k)
+                            {
+                                const std::size_t j = settings.base_step_joints[k];
+                                target_array[j] = node_array[j] + len * (k == 0 ? std::cos(angle) : std::sin(angle));
+                            }
+                        }
+                        else if (own_base_step)
                         {
                             // a step of the base of its own: random direction, length log-uniform in [base_step_min, base_step_max]
                             const float lo_len = std::max(settings.base_step_min, 1e-4F);
@@ -769,7 +1153,7 @@ namespace vamp::planning
                             std::size_t seen = 0;
                             for (auto j = 0U; j < ambient_dimension and seen < 2; ++j)
                             {
-                                if (joint_weight[j] < 0.5F)
+                                if (is_base(j))
                                 {
                                     target_array[j] = node_array[j] + len * (seen == 0 ? std::cos(angle) : std::sin(angle));
                                     seen++;
@@ -794,6 +1178,27 @@ namespace vamp::planning
                         environment);
                 }();
                 explore_failures[failure_index(extension)]++;
+                if constexpr (Traits::extra > 0)
+                {
+                    if (settings.time_log)
+                    {
+                        // diagnostics: the planar base's sampled move (the target after the base's own step) against its realized
+                        // move (the projected endpoint), and the yaw of each, with the arm step length, the status and the failure
+                        const auto na = Configuration(buffer_index(nearest_index)).to_array();
+                        const auto ta = target.to_array();
+                        const auto ea = extension.endpoint().to_array();
+                        const float xy_s = std::hypot(ta[0] - na[0], ta[1] - na[1]);
+                        sampled_base_xy[0] = ta[0];
+                        sampled_base_xy[1] = ta[1];
+                        const float xy_r = std::hypot(ea[0] - na[0], ea[1] - na[1]);
+                        const float yaw_s = std::remainder(std::atan2(ta[3], ta[2]) - std::atan2(na[3], na[2]), 6.2831853F);
+                        const float yaw_r = std::remainder(std::atan2(ea[3], ea[2]) - std::atan2(na[3], na[2]), 6.2831853F);
+                        std::fprintf(stderr, "TIMELOG step xy_sampled=%.6f xy_realized=%.6f yaw_sampled=%.6f yaw_realized=%.6f dq=%.6f status=%d failure=%d iter=%zu mode=%zu\n",
+                                     static_cast<double>(xy_s), static_cast<double>(xy_r), static_cast<double>(yaw_s),
+                                     static_cast<double>(yaw_r), static_cast<double>(target_distance),
+                                     static_cast<int>(extension.status), static_cast<int>(failure_index(extension)), iter, cur_mode);
+                    }
+                }
                 if constexpr (LocalPlanner::projecting)
                 {
                     if (static_cast<std::size_t>(lp.diagnostics().failure) == 0 and extension.status != SteerStatus::Trapped and
@@ -876,6 +1281,22 @@ namespace vamp::planning
                 }
 
 
+                if (adaptive_base)
+                {
+                    // per-node base radius: a failed projection grows the node's radius (below the cap) and the step is not added
+                    const bool failed = extension.status == SteerStatus::Trapped or extension.status == SteerStatus::Rejected;
+                    if constexpr (LocalPlanner::projecting)
+                    {
+                        if (failed and static_cast<std::size_t>(lp.diagnostics().failure) == 2 and adaptive_r < settings.base_step_max)
+                        {
+                            base_r[nearest_index] = std::min(adaptive_r * settings.base_step_grow, settings.base_step_max);
+                            grow_projection++;
+                            extend_counter_failed++;
+                            return std::nullopt;
+                        }
+                    }
+                }
+
                 if (extension.status == SteerStatus::Trapped or extension.status == SteerStatus::Rejected)
                 {
                     if (settings.dynamic_domain)
@@ -912,16 +1333,67 @@ namespace vamp::planning
                         //   << Configuration(buffer_index(nearest_index)) << " toward " << sample
                         //   << std::endl;
 
+                time_refused_last = false;
                 const auto [last, truncated] = insert_chain<Robot, Space>(
                     extension.waypoints,
                     nearest_index,
                     [&](const Configuration &c, std::size_t parent) { return add_node(c, parent); });
-                if (truncated or last == nearest_index)
+                if (not truncated and last != nearest_index)
                 {
-                    return std::nullopt;
+                    return last;
                 }
 
-                return last;
+                // lineage retry (opt-in, timed): the time window cut this chain, so extend from ancestors of its start instead.
+                // Depths 1, 2, 3, 5, 8, 13, 21, 32 along the parent pointers, nearest first, at most reparent_attempts tries; the
+                // steer and the chain are the same as the first attempt's, with the time checks of add_node.
+                if (timed and settings.reparent_attempts > 0 and time_refused_last)
+                {
+                    static constexpr std::array<std::size_t, 8> reparent_ladder{1, 2, 3, 5, 8, 13, 21, 32};
+                    std::size_t anc = nearest_index;
+                    std::size_t depth = 0;
+                    std::size_t attempts = 0;
+                    for (const std::size_t want : reparent_ladder)
+                    {
+                        while (depth < want and parents[anc] != anc)
+                        {
+                            anc = parents[anc];
+                            depth++;
+                        }
+                        if (depth < want or attempts >= settings.reparent_attempts)
+                        {
+                            break;
+                        }
+                        attempts++;
+                        reparent_tried++;
+                        const auto alt = lp.steer(
+                            Configuration(buffer_index(anc)),
+                            target,
+                            target_distance,
+                            settings.range,
+                            true,
+                            environment);
+                        if (alt.status == SteerStatus::Trapped or alt.status == SteerStatus::Rejected)
+                        {
+                            continue;
+                        }
+                        const auto [alt_last, alt_cut] = insert_chain<Robot, Space>(
+                            alt.waypoints,
+                            anc,
+                            [&](const Configuration &c, std::size_t parent) { return add_node(c, parent); });
+                        if (settings.time_log)
+                        {
+                            std::fprintf(stderr, "TIMELOG reparent iter=%zu depth=%zu tried=%zu ok=%d\n", iter, want, reparent_tried,
+                                         (not alt_cut and alt_last != anc) ? 1 : 0);
+                        }
+                        if (not alt_cut and alt_last != anc)
+                        {
+                            reparent_ok++;
+                            return alt_last;
+                        }
+                    }
+                }
+
+                return std::nullopt;
             };
 
 
@@ -1100,7 +1572,37 @@ namespace vamp::planning
 
             while (not solution and iter++ < settings.max_iterations and has_room())
             {
-                if (settings.frontier_attempt)
+                if (timed and settings.tree_dump_iter > 0 and iter == settings.tree_dump_iter)
+                {
+                    for (std::size_t i = 0; i < free_index; ++i)
+                    {
+                        const auto cfg = Configuration(buffer_index(i)).to_array();
+                        const double t_node = static_cast<double>(buffer_index(i)[ambient_dimension]);
+                        std::fprintf(stderr, "TREENODE %zu %zu %.6f %.6f %.6f", i, static_cast<std::size_t>(parents[i]), t_node,
+                                     static_cast<double>(times[i]), static_cast<double>(due_at(static_cast<float>(t_node))));
+                        for (auto j = 0U; j < ambient_dimension; ++j) { std::fprintf(stderr, " %.6f", static_cast<double>(cfg[j])); }
+                        std::fprintf(stderr, "\n");
+                    }
+                    std::fprintf(stderr, "TREEEND n=%zu iter=%zu\n", free_index, static_cast<std::size_t>(iter));
+                }
+                if (timed and settings.time_log and iter % 500 == 0)
+                {
+                    const double fl = static_cast<double>(times[frontier_index] - due_at(t_front));
+                    std::fprintf(stderr, "TIMELOG iter=%zu frontier_late=%.6f frontier_t=%.6f recent_mean_late=%.6f recent_n=%zu\n",
+                                 static_cast<std::size_t>(iter), fl, static_cast<double>(t_front),
+                                 late_n ? late_sum / static_cast<double>(late_n) : 0., late_n);
+                    late_sum = 0.;
+                    late_n = 0;
+                }
+
+                // timed + frontier_skip_late: the frontier attempt is skipped when the frontier node is late by at least the threshold
+                const bool frontier_skipped = timed and times[frontier_index] - due_at(t_front) >= settings.frontier_skip_late;
+                if (frontier_skipped and settings.time_log)
+                {
+                    std::fprintf(stderr, "TIMELOG frontier_skip iter=%zu frontier_late=%.6f\n", static_cast<std::size_t>(iter),
+                                 static_cast<double>(times[frontier_index] - due_at(t_front)));
+                }
+                if (settings.frontier_attempt and not frontier_skipped)
                 {
                     att_calls[1]++;
                     if (const auto front = explore(1))
@@ -1117,10 +1619,33 @@ namespace vamp::planning
                 att_calls[0]++;
                 if (not solution and has_room())
                 {
+                    if (timed)
+                    {
+                        if (t_front > time_last_front + 1e-4F) { time_last_front = t_front; time_stall = 0; } else { time_stall++; }
+                        time_w = 2.F * settings.time_tol * std::min(1.F, static_cast<float>(time_stall) / std::max(settings.time_T, 1e-3F));
+                    }
+
                     if (settings.band_r0 > 0.F)
                     {
                         if (t_front > bw_last_front + 1e-4F) { bw_last_front = t_front; bw_stall = 0; } else { bw_stall++; }
-                        bw_radius = std::min(settings.band_cap, settings.band_r0 * std::exp2(static_cast<float>(bw_stall) / std::max(settings.band_T, 1e-3F)));
+                        const float r_grow = std::min(settings.band_cap, settings.band_r0 * std::exp2(static_cast<float>(bw_stall) / std::max(settings.band_T, 1e-3F)));
+                        if (settings.band_log_uniform)
+                        {
+                            const float r_hi = std::min(r_grow, std::max(settings.band_r0, t_front - 1e-6F));
+                            if (r_hi > settings.band_r0)
+                            {
+                                const float u = xorshift01(bw_state);
+                                bw_radius = settings.band_r0 * std::pow(r_hi / settings.band_r0, u);
+                            }
+                            else
+                            {
+                                bw_radius = r_hi;
+                            }
+                        }
+                        else
+                        {
+                            bw_radius = r_grow;
+                        }
                         if (bw_radius >= t_front) { bw_whole++; }
                     }
 
@@ -1150,16 +1675,19 @@ namespace vamp::planning
             {
                 auto current = *solution;
                 result.path.emplace_back(buffer_index(current));
+                if (timed) { result.times.push_back(times[current]); }
                 while (parents[current] != current)
                 {
                     const auto parent = parents[current];
                     result.path.emplace_back(buffer_index(parent));
+                    if (timed) { result.times.push_back(times[parent]); }
                     result.cost += Traits::distance(
                         result.path[result.path.size() - 1], result.path[result.path.size() - 2]);
                     current = parent;
                 }
 
                 std::reverse(result.path.begin(), result.path.end());
+                if (timed) { std::reverse(result.times.begin(), result.times.end()); }
 
                 // Joined the goal tree: continue from the joined goal node down to its root.
                 if (joined)
@@ -1169,6 +1697,7 @@ namespace vamp::planning
                     {
                         g = goal_parents[g];
                         result.path.emplace_back(goal_at(g));
+                        if (timed) { result.times.push_back(std::numeric_limits<float>::quiet_NaN()); }
                         result.cost += Traits::distance(
                             result.path[result.path.size() - 1], result.path[result.path.size() - 2]);
                     }
@@ -1182,13 +1711,16 @@ namespace vamp::planning
                 // that stops short, as a receding horizon that only executes the first part of the plan can
                 auto current = frontier_index;
                 result.path.emplace_back(buffer_index(current));
+                if (timed) { result.times.push_back(times[current]); }
                 while (parents[current] != current)
                 {
                     current = parents[current];
                     result.path.emplace_back(buffer_index(current));
+                    if (timed) { result.times.push_back(times[current]); }
                 }
 
                 std::reverse(result.path.begin(), result.path.end());
+                if (timed) { std::reverse(result.times.begin(), result.times.end()); }
             }
 
             result.nanoseconds = vamp::utils::get_elapsed_nanoseconds(start_time);
@@ -1278,6 +1810,9 @@ namespace vamp::planning
                 result.size.emplace_back(c);
             }
 
+            // diagnostics (every run): extensions and walks that succeeded, and the base radius growth (0 unless base_step_grow)
+            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu\n",
+                         extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection);
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }
@@ -1324,6 +1859,12 @@ namespace vamp::planning
             for (const auto c : walk_ok_joint) { result.size.emplace_back(c); }
             for (const auto c : explore_ok_limit) { result.size.emplace_back(c); }
             for (const auto c : explore_ok_joint) { result.size.emplace_back(c); }
+            if (timed)
+            {
+                result.size.emplace_back(time_rejects);
+                result.size.emplace_back(time_clamped);
+                for (const auto c : time_refused_ratio) { result.size.emplace_back(c); }
+            }
 
             return result;
         }
