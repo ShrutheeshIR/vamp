@@ -87,5 +87,11 @@ namespace vamp::planning::constraint
         // further than twice the step it was asked to make: with weights, that distance and the step are in the same
         // weighted metric (see TaskSpaceRRTCSettings::joint_weights).
         std::vector<float> metric_weights;
+
+        // Per-joint diagonal step scale s_j for the stacked LM solve: solves
+        // W^-1 J^T (J W^-1 J^T + lambda I)^-1 e with W^-1 = diag(s_j^2) by scaling
+        // Jacobian columns by s_j before the solver and the resulting gradient by s_j after.
+        // Empty (default) = unweighted (s_j = 1).
+        std::vector<float> proj_step_scale;
     };
 }  // namespace vamp::planning::constraint

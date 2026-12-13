@@ -319,6 +319,7 @@ namespace vamp::binding
         std::size_t nanoseconds{0};
         std::size_t iterations{0};
         std::vector<std::size_t> size;
+        std::vector<float> times;  // timed planning: the arrival time (s) of each planner state (empty otherwise; NaN in the goal tree)
         bool interpolated{false};
     };
 
@@ -820,15 +821,29 @@ namespace vamp::binding
             std::vector<typename vamp::planning::CurveSpace<Robot>::State> &dense,
             CurveInterpDiag *diag = nullptr,
             const std::vector<ConstraintSetT> *singles = nullptr,
-            CurveRepair *repair = nullptr) -> bool
+            CurveRepair *repair = nullptr,
+            const std::vector<float> *input_times = nullptr,
+            std::vector<float> *dense_times = nullptr) -> bool
         {
             dense.clear();
+            if (dense_times != nullptr)
+            {
+                dense_times->clear();
+            }
             if (states.empty())
             {
                 return true;
             }
 
+            // timed: the new states of the piece from states[i - 1] to states[i] get times by joint distance along the piece,
+            // from the time of states[i - 1] to the time of states[i]
+            using Space = vamp::planning::CurveSpace<Robot>;
+            const bool timed = input_times != nullptr and dense_times != nullptr and input_times->size() == states.size();
             dense.emplace_back(states.front());
+            if (timed)
+            {
+                dense_times->push_back((*input_times)[0]);
+            }
             for (auto i = 1U; i < states.size(); ++i)
             {
                 if (diag != nullptr and diag->fail_reason == 0)
@@ -836,9 +851,39 @@ namespace vamp::binding
                     diag->fail_piece = i;
                 }
 
+                const auto before = dense.size();
                 if (not refine_curve_piece(lp, environment, states[i - 1], states[i], step, 0, dense, diag, singles, repair))
                 {
                     return false;
+                }
+
+                if (timed)
+                {
+                    const float t0 = (*input_times)[i - 1];
+                    const float t1 = (*input_times)[i];
+                    std::vector<double> cum{0.0};
+                    auto prev = Space::to_ambient(dense[before - 1]).to_array();
+                    for (auto k = before; k < dense.size(); ++k)
+                    {
+                        const auto cur = Space::to_ambient(dense[k]).to_array();
+                        double d2 = 0.0;
+                        for (auto j = 0U; j < Robot::dimension; ++j)
+                        {
+                            const double dj = static_cast<double>(cur[j]) - static_cast<double>(prev[j]);
+                            d2 += dj * dj;
+                        }
+
+                        cum.push_back(cum.back() + std::sqrt(d2));
+                        prev = cur;
+                    }
+
+                    const double total = cum.back();
+                    const auto n_new = cum.size() - 1;
+                    for (auto k = 1U; k <= n_new; ++k)
+                    {
+                        const double frac = total > 0.0 ? cum[k] / total : static_cast<double>(k) / static_cast<double>(n_new);
+                        dense_times->push_back(static_cast<float>(t0 + (t1 - t0) * frac));
+                    }
                 }
             }
 
@@ -857,7 +902,8 @@ namespace vamp::binding
             const ConstraintSettings &cs,
             float step,
             std::size_t repair_batches,
-            float repair_scale) -> CurveSpaceResult<Robot>
+            float repair_scale,
+            const std::vector<float> &times) -> CurveSpaceResult<Robot>
         {
             using Space = vamp::planning::CurveSpace<Robot>;
             using CurveLP = vamp::planning::constraint::ConstrainedLocalPlanner<Robot, rake, Robot::resolution, Space>;
@@ -865,6 +911,11 @@ namespace vamp::binding
             if (path.size() != parameters.size())
             {
                 throw std::invalid_argument("path and parameters must have the same length");
+            }
+
+            if (not times.empty() and times.size() != path.size())
+            {
+                throw std::invalid_argument("times must be empty or have one entry per path state");
             }
 
             if (not(step > 0.F))
@@ -892,10 +943,14 @@ namespace vamp::binding
             CurveRepair repair;
             repair.budget = repair_batches;
             repair.scale = repair_scale;
+            std::vector<float> dense_times;
             out.solved = interpolate_curve_states(
-                lp, make_environment<Robot>(env), states, step, dense, &out.diag, &singles, &repair);
+                lp, make_environment<Robot>(env), states, step, dense, &out.diag, &singles, &repair,
+                times.empty() ? nullptr : &times, times.empty() ? nullptr : &dense_times);
             out.diag.recovered = out.solved and out.diag.fail_reason != 0;
             out.interpolated = out.solved;
+            // timed: the times of the output states (of the input states when the interpolation did not apply)
+            out.times = (out.solved) ? dense_times : times;
             for (const auto &state : (out.solved) ? dense : states)
             {
                 const auto array = Space::to_ambient(state).to_array();
@@ -1216,6 +1271,7 @@ namespace vamp::binding
             out.nanoseconds = result.nanoseconds;
             out.iterations = result.iterations;
             out.size = result.size;
+            out.times = result.times;
 
             std::vector<typename Space::State> states;
             for (const auto &path_state : result.path)
@@ -1980,6 +2036,7 @@ namespace vamp::binding
                     .def_ro("nanoseconds", &CurveResult::nanoseconds, "Nanoseconds taken.")
                     .def_ro("iterations", &CurveResult::iterations, "Planner iterations used.")
                     .def_ro("size", &CurveResult::size, "Sizes of the planner's data structures (tree nodes).")
+                    .def_ro("times", &CurveResult::times, "Timed planning: the arrival time (s) of each state of the path (empty when timing is off; NaN in the goal tree).")
                     .def_ro(
                         "interpolated",
                         &CurveResult::interpolated,
@@ -2317,6 +2374,7 @@ namespace vamp::binding
                         "step"_a = 0.01F,
                         "repair_batches"_a = 0,
                         "repair_scale"_a = 0.00025F,
+                        "times"_a = std::vector<float>{},
                         "Densify a path in (q, t) on a curve: states are inserted until consecutive ones are at most "
                         "step apart in the joints (infinity norm), each interpolated in (q, t) and projected onto "
                         "manifold_constraints (the lerp constraints of the curve, and a CoMConstraint if there is one) "
