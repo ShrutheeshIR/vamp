@@ -398,8 +398,28 @@ namespace vamp::planning::constraint
                     }
                 }
 
+                const bool step_weighted = settings_.proj_step_scale.size() == n;
+                if (step_weighted)
+                {
+                    for (auto j = 0U; j < n; ++j)
+                    {
+                        const auto sj = Row::fill(settings_.proj_step_scale[j]);
+                        for (auto r = 0U; r < rows; ++r)
+                        {
+                            input.jac[r * n + j] = input.jac[r * n + j] * sj;
+                        }
+                    }
+                }
+
                 Block gradient;
                 Robot::template solve_stacked_error_lm_inner<rake>(input, gradient);
+                if (step_weighted)
+                {
+                    for (auto j = 0U; j < n; ++j)
+                    {
+                        gradient[j] = gradient[j] * Row::fill(settings_.proj_step_scale[j]);
+                    }
+                }
                 integrate_step<Robot, rake>(q, gradient, settings_.descend_rate);
                 return true;
             }
@@ -447,6 +467,7 @@ namespace vamp::planning::constraint
                     continue;
                 }
 
+                const bool step_weighted = settings_.proj_step_scale.size() == n;
                 Eigen::MatrixXf a(count, n);
                 Eigen::VectorXf e(count);
                 for (auto r = 0U; r < count; ++r)
@@ -454,7 +475,7 @@ namespace vamp::planning::constraint
                     e[r] = err[used[r]];
                     for (auto j = 0U; j < n; ++j)
                     {
-                        a(r, j) = jac[used[r] * n + j];
+                        a(r, j) = jac[used[r] * n + j] * (step_weighted ? settings_.proj_step_scale[j] : 1.F);
                     }
                 }
 
@@ -463,7 +484,7 @@ namespace vamp::planning::constraint
                 const Eigen::VectorXf delta = a.transpose() * gram.ldlt().solve(e);
                 for (auto j = 0U; j < n; ++j)
                 {
-                    step[j][lane] = delta[j];
+                    step[j][lane] = delta[j] * (step_weighted ? settings_.proj_step_scale[j] : 1.F);
                 }
             }
 

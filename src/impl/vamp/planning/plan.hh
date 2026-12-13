@@ -185,6 +185,8 @@ namespace vamp::planning
         std::size_t nanoseconds{0};
         std::size_t iterations{0};
         std::vector<std::size_t> size;
+        // Timed planning only (empty otherwise): the arrival time (s) of each path state; NaN for goal-tree states.
+        std::vector<float> times;
     };
 
     template <typename Robot, typename Space = Robot>
