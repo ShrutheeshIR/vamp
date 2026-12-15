@@ -579,6 +579,7 @@ namespace vamp::planning
             };
             std::size_t guide_steps = 0;     // diagnostics: walk steps whose target the guide moved
             std::size_t fit_shrunk = 0;      // diagnostics: exploration steps shrunk to fit the window (time_step_fit)
+            std::size_t guide_explores = 0;  // diagnostics: exploration steps whose base the guide moved (guide_explore)
             float guided_length = 0.F;       // the length of the current guided walk step (joints, guide move and t)
 
             // Greedy walk from `node` toward the region: one clamped LM step per added node.
@@ -1246,6 +1247,34 @@ namespace vamp::planning
                         }
 
                         target_array[ambient_dimension] = node_array[ambient_dimension] + t_move;
+                        if (guided and settings.guide_explore and own_base_step)
+                        {
+                            // the base heads for the guide at the new t (on top of its random own step), yaw for the yaw guide
+                            const float t_new = target_array[ambient_dimension];
+                            const float due_dt = timed ? std::max(0.F, due_at(t_new) - due_at(node_array[ambient_dimension])) : 1e30F;
+                            const std::array<float, 2> g = guide_at(t_new);
+                            for (std::size_t a = 0; a < 2; ++a)
+                            {
+                                const std::size_t j = settings.guide_joints[a];
+                                const float cap = timed ? settings.joint_speed[j] * due_dt / (1.F + settings.time_margin) : 1e30F;
+                                const float d = std::max(-cap, std::min(cap, settings.guide_gain * (g[a] - node_array[j])));
+                                target_array[j] += d;
+                            }
+
+                            if (yaw_guided)
+                            {
+                                const std::size_t j = settings.guide_yaw_joint;
+                                const float a0 = std::atan2(target_array[j + 1], target_array[j]);
+                                const float cap = timed ? settings.joint_speed[j] * due_dt / (1.F + settings.time_margin) : 1e30F;
+                                const float d = std::max(-cap, std::min(cap, settings.guide_gain *
+                                                                               std::remainder(guide_yaw_at(t_new) - a0, 6.2831853F)));
+                                target_array[j] = std::cos(a0 + d);
+                                target_array[j + 1] = std::sin(a0 + d);
+                            }
+
+                            guide_explores++;
+                        }
+
                         float fit = 1.F;
                         if (timed and settings.time_step_fit > 0.F)
                         {
@@ -1914,9 +1943,9 @@ namespace vamp::planning
             }
 
             // diagnostics (every run): extensions and walks that succeeded, and the base radius growth (0 unless base_step_grow)
-            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu\n",
+            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu guide_explores=%zu\n",
                          extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps,
-                         fit_shrunk);
+                         fit_shrunk, guide_explores);
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }

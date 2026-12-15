@@ -236,5 +236,10 @@ namespace vamp::planning
         // the window still allows: due(t_target) + time_tol - tau(nearest). Without it a step of `range` toward a random
         // sample needs more time than the window leaves on most steps, and the node is refused.
         float time_step_fit = 0.F;
+
+        // With a base guide and the decoupled step's own base step (base_step_max > 0): off by default. The exploration step's
+        // base x / y move toward the guide at the step's new t (plus the own base step's random move, as without it), and its
+        // yaw toward the yaw guide when there is one, each capped by the joint speed over the step's scheduled time when timed.
+        bool guide_explore = false;
     };
 }  // namespace vamp::planning
