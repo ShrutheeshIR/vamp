@@ -77,7 +77,12 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("joint_weights", &vp::TaskSpaceRRTCSettings::joint_weights)
         .def_rw("walk_by_parameter", &vp::TaskSpaceRRTCSettings::walk_by_parameter)
         .def_rw("nn_joint_weights", &vp::TaskSpaceRRTCSettings::nn_joint_weights)
-        .def_rw("walk_advance_t_only", &vp::TaskSpaceRRTCSettings::walk_advance_t_only);
+        .def_rw("walk_advance_t_only", &vp::TaskSpaceRRTCSettings::walk_advance_t_only)
+        .def_rw("guide_t", &vp::TaskSpaceRRTCSettings::guide_t)
+        .def_rw("guide_x", &vp::TaskSpaceRRTCSettings::guide_x)
+        .def_rw("guide_y", &vp::TaskSpaceRRTCSettings::guide_y)
+        .def_rw("guide_joints", &vp::TaskSpaceRRTCSettings::guide_joints)
+        .def_rw("guide_gain", &vp::TaskSpaceRRTCSettings::guide_gain);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())

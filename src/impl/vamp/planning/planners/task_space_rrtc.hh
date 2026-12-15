@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 #include <optional>
 #include <vector>
 
@@ -542,6 +543,27 @@ namespace vamp::planning
                 return true;
             };
 
+            // Base guide (TaskSpaceRRTCSettings::guide_t): the guide's planar base position at curve parameter t
+            const bool guided = Traits::extra > 0 and not settings.guide_t.empty();
+            if (guided and (settings.guide_x.size() != settings.guide_t.size() or settings.guide_y.size() != settings.guide_t.size() or
+                            settings.guide_joints.size() != 2 or settings.guide_joints[0] >= ambient_dimension or
+                            settings.guide_joints[1] >= ambient_dimension))
+            {
+                throw std::invalid_argument("base guide: guide_x / guide_y must match guide_t, and guide_joints must be two joint indices");
+            }
+            const auto guide_at = [&](float t) -> std::array<float, 2>
+            {
+                const auto &x = settings.guide_t;
+                if (t <= x.front()) { return {settings.guide_x.front(), settings.guide_y.front()}; }
+                if (t >= x.back()) { return {settings.guide_x.back(), settings.guide_y.back()}; }
+                const auto k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                const float w = (t - x[k - 1]) / (x[k] - x[k - 1]);
+                return {settings.guide_x[k - 1] + w * (settings.guide_x[k] - settings.guide_x[k - 1]),
+                        settings.guide_y[k - 1] + w * (settings.guide_y[k] - settings.guide_y[k - 1])};
+            };
+            std::size_t guide_steps = 0;     // diagnostics: walk steps whose target the guide moved
+            float guided_length = 0.F;       // the length of the current guided walk step (joints, guide move and t)
+
             // Greedy walk from `node` toward the region: one clamped LM step per added node.
             const auto walk_impl = [&](std::size_t node)
             {
@@ -614,6 +636,33 @@ namespace vamp::planning
                             const auto it = std::upper_bound(sw.begin(), sw.end(), q[ambient_dimension] + 1e-6F);
                             if (it != sw.end() and next[ambient_dimension] > *it) { next[ambient_dimension] = *it; }
                         }
+
+                        if (guided)
+                        {
+                            // base guide: the base joints of the target move toward the guide at the new t (capped by
+                            // the joint speed over the step's scheduled time when timed), and the step grows by that move
+                            const float t_new = next[ambient_dimension];
+                            const float due_dt = timed ? std::max(0.F, due_at(t_new) - due_at(q[ambient_dimension])) : 0.F;
+                            const std::array<float, 2> g = guide_at(t_new);
+                            float extra2 = 0.F;
+                            for (std::size_t a = 0; a < 2; ++a)
+                            {
+                                const std::size_t j = settings.guide_joints[a];
+                                float d = settings.guide_gain * (g[a] - q[j]);
+                                if (timed)
+                                {
+                                    const float cap = settings.joint_speed[j] * due_dt / (1.F + settings.time_margin);
+                                    d = std::max(-cap, std::min(cap, d));
+                                }
+
+                                next[j] = q[j] + d;
+                                extra2 += d * d * joint_weight2[j];
+                            }
+
+                            guide_steps++;
+                            const float stepped = std::min(norm, walk_range);
+                            guided_length = std::sqrt(stepped * stepped + extra2);
+                        }
                     }
 
                     if constexpr (LocalPlanner::projecting and Traits::extra > 0)
@@ -623,7 +672,7 @@ namespace vamp::planning
                         // every extension of a constrained RRT does (with the continuity and collision checks), and
                         // returns the chain of on-manifold waypoints. The walk then judges the chain's endpoint.
                         const Configuration target(next);
-                        const float step_length = std::min(norm, settings.range);
+                        const float step_length = guided ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
                         const auto extension = lp.steer(
                             Configuration(buffer_index(current)), target, step_length, settings.range, true, environment);
                         walk_steps++;
@@ -1811,8 +1860,8 @@ namespace vamp::planning
             }
 
             // diagnostics (every run): extensions and walks that succeeded, and the base radius growth (0 unless base_step_grow)
-            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu\n",
-                         extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection);
+            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu\n",
+                         extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps);
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }

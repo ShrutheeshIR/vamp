@@ -212,5 +212,18 @@ namespace vamp::planning
         // For a Space with a curve parameter t: the goal walk takes its step in t alone, the joints stay at the current
         // node's values. Off by default (the joint step as before).
         bool walk_advance_t_only = false;
+
+        // Base guide (opt-in; empty guide_t = off). For a Space with a curve parameter t: a planned path of the base's
+        // planar position, guide_x / guide_y at the curve parameters guide_t (increasing; piecewise linear between them,
+        // held beyond the ends), for the joints guide_joints (two state indices: base x, then base y). Each goal-walk step
+        // moves those joints of its target toward the guide at the step's new t before the projection, so the base moves
+        // ahead of the hands instead of only as far as the step's projection needs. When timed (joint_speed set), the move
+        // of joint j is capped at joint_speed[j] x (due(t_new) - due(t)) / (1 + time_margin), so it never makes the step
+        // late by itself; guide_gain (0..1) is the fraction of the remaining gap taken per step.
+        std::vector<float> guide_t;
+        std::vector<float> guide_x;
+        std::vector<float> guide_y;
+        std::vector<std::size_t> guide_joints;
+        float guide_gain = 1.F;
     };
 }  // namespace vamp::planning
