@@ -304,6 +304,86 @@ namespace vamp::planning
                 return arg;
             };
 
+            // Early rejection (TaskSpaceRRTCSettings::reach_t): how far the base point (bx, by) is out of reach of the farthest
+            // end effector target at curve parameter t (<= 0: every target within its reach_radius + reach_margin)
+            const bool reaching = Traits::extra > 0 and not settings.reach_t.empty();
+            const std::size_t reach_E = settings.reach_radius.size();
+            if (reaching and (reach_E == 0 or settings.reach_xy.size() != settings.reach_t.size() * reach_E * 2 or
+                              settings.reach_joints.size() != 2 or settings.reach_joints[0] >= ambient_dimension or
+                              settings.reach_joints[1] >= ambient_dimension))
+            {
+                throw std::invalid_argument("reach: reach_xy must hold reach_t.size() x reach_radius.size() planar points, and "
+                                            "reach_joints two joint indices");
+            }
+            if ((settings.reach_reject or settings.dead_speed > 0.F or settings.reach_sample_fraction > 0.F) and not reaching)
+            {
+                throw std::invalid_argument("reach_reject / dead_speed / reach_sample_fraction need reach_t");
+            }
+            if (settings.dead_speed > 0.F and not timed)
+            {
+                throw std::invalid_argument("dead_speed needs timing (joint_speed)");
+            }
+            std::size_t reach_rejects = 0;   // diagnostics: exploration targets dropped by reach_reject
+            std::size_t dead_rejects = 0;    // diagnostics: nodes refused by dead_speed
+            std::size_t reach_samples = 0;   // diagnostics: exploration bases drawn in reach (reach_sample_fraction)
+            std::size_t reach_sample_empty = 0;   // and the draws where no try landed in every disk
+            std::size_t proj_iters_all = 0;  // diagnostics: projection iterations of every exploration steer that projected or
+            std::size_t proj_n_all = 0;      // failed to (None or NoLaneProjected), and how many
+            // the planar target of end effector e at curve parameter t (linear between the knots)
+            const auto reach_center = [&](std::size_t e, float t) -> std::array<float, 2>
+            {
+                const auto &x = settings.reach_t;
+                std::size_t k0 = 0, k1 = 0;
+                float w = 0.F;
+                if (t >= x.back()) { k0 = k1 = x.size() - 1; }
+                else if (t > x.front())
+                {
+                    k1 = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                    k0 = k1 - 1;
+                    w = (t - x[k0]) / (x[k1] - x[k0]);
+                }
+                const float *p0 = &settings.reach_xy[(k0 * reach_E + e) * 2];
+                const float *p1 = &settings.reach_xy[(k1 * reach_E + e) * 2];
+                return {p0[0] + w * (p1[0] - p0[0]), p0[1] + w * (p1[1] - p0[1])};
+            };
+            const auto reach_excess_at = [&](float bx, float by, std::size_t k0, std::size_t k1, float w) -> float
+            {
+                float worst = -1e30F;
+                for (std::size_t e = 0; e < reach_E; ++e)
+                {
+                    const float *p0 = &settings.reach_xy[(k0 * reach_E + e) * 2];
+                    const float *p1 = &settings.reach_xy[(k1 * reach_E + e) * 2];
+                    const float dx = bx - (p0[0] + w * (p1[0] - p0[0]));
+                    const float dy = by - (p0[1] + w * (p1[1] - p0[1]));
+                    worst = std::max(worst, std::sqrt(dx * dx + dy * dy) - settings.reach_radius[e] - settings.reach_margin);
+                }
+
+                return worst;
+            };
+            const auto reach_excess = [&](float bx, float by, float t) -> float
+            {
+                const auto &x = settings.reach_t;
+                if (t <= x.front()) { return reach_excess_at(bx, by, 0, 0, 0.F); }
+                if (t >= x.back()) { return reach_excess_at(bx, by, x.size() - 1, x.size() - 1, 0.F); }
+                const auto k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                return reach_excess_at(bx, by, k - 1, k, (t - x[k - 1]) / (x[k] - x[k - 1]));
+            };
+            // dead_speed: some knot after t the base point cannot bring within reach by its window's late edge, leaving at tau
+            const float late_edge = std::max(settings.time_tol, settings.time_clamp_limit);
+            const auto dead_at = [&](float bx, float by, float t, float tau) -> bool
+            {
+                const auto &x = settings.reach_t;
+                for (std::size_t k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin()); k < x.size(); ++k)
+                {
+                    const float excess = reach_excess_at(bx, by, k, k, 0.F);
+                    if (excess > 0.F and excess > settings.dead_speed * (due_at(x[k]) + late_edge - tau)) { return true; }
+                }
+
+                return false;
+            };
+            // diagnostics: the joint whose travel set each refused node's earliest arrival (time_rejects by joint)
+            std::array<std::size_t, 32> refused_joint{};
+
             float bw_radius = settings.band_r0, bw_last_front = -1.F;
             std::size_t bw_stall = 0, bw_picks = 0, bw_whole = 0, bw_nocand = 0;
             std::uint32_t bw_state = 2463534242U;
@@ -368,6 +448,7 @@ namespace vamp::planning
                             if (earliest - due_c > clamp_limit)
                             {
                                 time_rejects++;
+                                refused_joint[std::min<std::size_t>(31, travel_joint(p_array, c_array))]++;
                                 const float window_end = due_c + settings.time_tol - times[parent];
                                 const float travel = earliest - times[parent];
                                 const std::size_t bin = window_end <= 0.F ? 0 : (travel < window_end ? 1 : (travel < 2.F * window_end ? 2 : (travel < 5.F * window_end ? 3 : 4)));
@@ -430,6 +511,19 @@ namespace vamp::planning
                             time_clamped++;
                             clamped_now = true;
                             tau = earliest;
+                        }
+                    }
+                }
+
+                if constexpr (Traits::extra > 0)
+                {
+                    if (settings.dead_speed > 0.F and free_index > 0)
+                    {
+                        const auto c_array = c.to_array();
+                        if (dead_at(c_array[settings.reach_joints[0]], c_array[settings.reach_joints[1]], c_array[ambient_dimension], tau))
+                        {
+                            dead_rejects++;
+                            return std::nullopt;
                         }
                     }
                 }
@@ -582,6 +676,7 @@ namespace vamp::planning
             std::size_t fit_shrunk = 0;      // diagnostics: exploration steps shrunk to fit the window (time_step_fit)
             std::size_t guide_explores = 0;  // diagnostics: exploration steps whose base the guide moved (guide_explore)
             float guided_length = 0.F;       // the length of the current guided walk step (joints, guide move and t)
+            bool guided_step = false;        // the current walk step was pulled toward the guide (guide_walk_fraction)
 
             // Greedy walk from `node` toward the region: one clamped LM step per added node.
             const auto walk_impl = [&](std::size_t node)
@@ -656,7 +751,11 @@ namespace vamp::planning
                             if (it != sw.end() and next[ambient_dimension] > *it) { next[ambient_dimension] = *it; }
                         }
 
-                        if (guided)
+                        const bool pull = guided and (settings.guide_walk_fraction >= 1.F or
+                                                      (settings.guide_walk_fraction > 0.F and
+                                                       xorshift01(base_state) < settings.guide_walk_fraction));
+                        guided_step = pull;
+                        if (pull)
                         {
                             // base guide: the base joints of the target move toward the guide at the new t (capped by
                             // the joint speed over the step's scheduled time when timed), and the step grows by that move
@@ -709,7 +808,7 @@ namespace vamp::planning
                         // every extension of a constrained RRT does (with the continuity and collision checks), and
                         // returns the chain of on-manifold waypoints. The walk then judges the chain's endpoint.
                         const Configuration target(next);
-                        const float step_length = guided ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
+                        const float step_length = guided_step ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
                         const auto extension = lp.steer(
                             Configuration(buffer_index(current)), target, step_length, settings.range, true, environment);
                         walk_steps++;
@@ -1248,13 +1347,55 @@ namespace vamp::planning
                         }
 
                         target_array[ambient_dimension] = node_array[ambient_dimension] + t_move;
-                        if (guided and settings.guide_explore and own_base_step and
+                        bool reach_drawn = false;
+                        if (reaching and own_base_step and settings.reach_sample_fraction > 0.F and
+                            (settings.reach_sample_fraction >= 1.F or xorshift01(base_state) < settings.reach_sample_fraction))
+                        {
+                            // the base uniform over the bases within reach of every end effector's target at the new t
+                            const float t_new = target_array[ambient_dimension];
+                            std::size_t smallest = 0;
+                            for (std::size_t e = 1; e < reach_E; ++e)
+                            {
+                                if (settings.reach_radius[e] < settings.reach_radius[smallest]) { smallest = e; }
+                            }
+                            const auto c0 = reach_center(smallest, t_new);
+                            const float r0 = settings.reach_radius[smallest] + settings.reach_margin;
+                            for (std::size_t attempt = 0; attempt < 64 and not reach_drawn; ++attempt)
+                            {
+                                const float rr = r0 * std::sqrt(xorshift01(base_state));
+                                const float ang = 6.2831853F * xorshift01(base_state);
+                                const float bx = c0[0] + rr * std::cos(ang), by = c0[1] + rr * std::sin(ang);
+                                bool inside = true;
+                                for (std::size_t e = 0; e < reach_E and inside; ++e)
+                                {
+                                    const auto c = reach_center(e, t_new);
+                                    const float r = settings.reach_radius[e] + settings.reach_margin;
+                                    inside = (bx - c[0]) * (bx - c[0]) + (by - c[1]) * (by - c[1]) <= r * r;
+                                }
+                                if (inside)
+                                {
+                                    target_array[settings.reach_joints[0]] = bx;
+                                    target_array[settings.reach_joints[1]] = by;
+                                    reach_drawn = true;
+                                }
+                            }
+                            if (reach_drawn) { reach_samples++; } else { reach_sample_empty++; }
+                        }
+
+                        if (not reach_drawn and guided and settings.guide_explore and own_base_step and
                             (settings.guide_explore_fraction >= 1.F or xorshift01(base_state) < settings.guide_explore_fraction))
                         {
                             // the base heads for the guide at the new t (on top of its random own step), yaw for the yaw guide
                             const float t_new = target_array[ambient_dimension];
                             const float due_dt = timed ? std::max(0.F, due_at(t_new) - due_at(node_array[ambient_dimension])) : 1e30F;
-                            const std::array<float, 2> g = guide_at(t_new);
+                            std::array<float, 2> g = guide_at(t_new);
+                            if (settings.guide_explore_radius > 0.F)
+                            {
+                                const float rr = settings.guide_explore_radius * std::sqrt(xorshift01(base_state));
+                                const float ang = 6.2831853F * xorshift01(base_state);
+                                g[0] += rr * std::cos(ang);
+                                g[1] += rr * std::sin(ang);
+                            }
                             for (std::size_t a = 0; a < 2; ++a)
                             {
                                 const std::size_t j = settings.guide_joints[a];
@@ -1293,6 +1434,14 @@ namespace vamp::planning
                                 }
                                 fit_shrunk++;
                             }
+                        }
+
+                        if (settings.reach_reject and
+                            reach_excess(target_array[settings.reach_joints[0]], target_array[settings.reach_joints[1]],
+                                         target_array[ambient_dimension]) > 0.F)
+                        {
+                            reach_rejects++;
+                            return std::nullopt;
                         }
 
                         target = Configuration(target_array.data());   // the array is padded to the SIMD width: read its first dimension values
@@ -1382,6 +1531,12 @@ namespace vamp::planning
 
                 if constexpr (LocalPlanner::projecting)
                 {
+                    if (const auto fk = static_cast<std::size_t>(lp.diagnostics().failure); fk == 0 or fk == 2)
+                    {
+                        proj_iters_all += lp.diagnostics().projection.iterations;
+                        proj_n_all++;
+                    }
+
                     if ((extension.status == SteerStatus::Trapped or extension.status == SteerStatus::Rejected) and
                         static_cast<std::size_t>(lp.diagnostics().failure) == 2)
                     {
@@ -1945,9 +2100,9 @@ namespace vamp::planning
             }
 
             // diagnostics (every run): extensions and walks that succeeded, and the base radius growth (0 unless base_step_grow)
-            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu guide_explores=%zu\n",
+            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu guide_explores=%zu reach_rejects=%zu dead_rejects=%zu reach_samples=%zu reach_sample_empty=%zu proj_iters_all=%zu proj_n_all=%zu\n",
                          extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps,
-                         fit_shrunk, guide_explores);
+                         fit_shrunk, guide_explores, reach_rejects, dead_rejects, reach_samples, reach_sample_empty, proj_iters_all, proj_n_all);
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }
@@ -2000,6 +2155,28 @@ namespace vamp::planning
                 result.size.emplace_back(time_clamped);
                 for (const auto c : time_refused_ratio) { result.size.emplace_back(c); }
             }
+
+            // marker 7777771, then 85 counts, always last: reach_rejects, dead_rejects, exploration steers by SteerFailure
+            // [12] (11: ok), walk steps by SteerFailure [12], and the time-refused nodes by the joint whose travel set their
+            // earliest arrival [32]
+            result.size.emplace_back(7777771);
+            result.size.emplace_back(reach_rejects);
+            result.size.emplace_back(dead_rejects);
+            for (const auto c : explore_failures) { result.size.emplace_back(c); }
+            for (const auto c : walk_failures) { result.size.emplace_back(c); }
+            for (const auto c : refused_joint) { result.size.emplace_back(c); }
+            // then the projections: exits of the exploration steers that found no projected lane [4] (Converged, MaxIterations,
+            // Stalled, Drifted) and their iterations, the base move of the exploration steps by log bins [9] that failed
+            // that way and [9] that worked, the iterations and count of every exploration steer's projection, and the
+            // reach-conditioned draws (landed, none landed): 83 + 2 = 85 counts after the marker
+            for (const auto c : proj_exit) { result.size.emplace_back(c); }
+            result.size.emplace_back(proj_iters);
+            for (const auto c : base_noproj) { result.size.emplace_back(c); }
+            for (const auto c : base_ok) { result.size.emplace_back(c); }
+            result.size.emplace_back(proj_iters_all);
+            result.size.emplace_back(proj_n_all);
+            result.size.emplace_back(reach_samples);
+            result.size.emplace_back(reach_sample_empty);
 
             return result;
         }

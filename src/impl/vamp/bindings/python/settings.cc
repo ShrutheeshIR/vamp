@@ -88,7 +88,17 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("time_step_fit", &vp::TaskSpaceRRTCSettings::time_step_fit)
         .def_rw("guide_explore", &vp::TaskSpaceRRTCSettings::guide_explore)
         .def_rw("time_early_margin", &vp::TaskSpaceRRTCSettings::time_early_margin)
-        .def_rw("guide_explore_fraction", &vp::TaskSpaceRRTCSettings::guide_explore_fraction);
+        .def_rw("guide_explore_fraction", &vp::TaskSpaceRRTCSettings::guide_explore_fraction)
+        .def_rw("guide_walk_fraction", &vp::TaskSpaceRRTCSettings::guide_walk_fraction)
+        .def_rw("guide_explore_radius", &vp::TaskSpaceRRTCSettings::guide_explore_radius)
+        .def_rw("reach_t", &vp::TaskSpaceRRTCSettings::reach_t)
+        .def_rw("reach_xy", &vp::TaskSpaceRRTCSettings::reach_xy)
+        .def_rw("reach_radius", &vp::TaskSpaceRRTCSettings::reach_radius)
+        .def_rw("reach_joints", &vp::TaskSpaceRRTCSettings::reach_joints)
+        .def_rw("reach_margin", &vp::TaskSpaceRRTCSettings::reach_margin)
+        .def_rw("reach_reject", &vp::TaskSpaceRRTCSettings::reach_reject)
+        .def_rw("dead_speed", &vp::TaskSpaceRRTCSettings::dead_speed)
+        .def_rw("reach_sample_fraction", &vp::TaskSpaceRRTCSettings::reach_sample_fraction);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())

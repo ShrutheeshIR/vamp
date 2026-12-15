@@ -249,5 +249,34 @@ namespace vamp::planning
         // earlier than due - time_tol + time_early_margin. A waypoint between two nodes gets its time by interpolation,
         // which can fall a few ms before the edge where the schedule bends; the late edge (due + time_tol) is unchanged.
         float time_early_margin = 0.F;
+
+        // Guide as a sampling bias (the guide never overrides the base on every step). guide_walk_fraction: the probability
+        // that a goal-walk step is pulled toward the guide (1, the default: every step, as before; 0: the walk ignores the
+        // guide). guide_explore_radius (m): a guided exploration step heads for the guide point moved by a uniform random
+        // offset in a disk of this radius, so the guided samples spread around the guide instead of lying on it (0: none).
+        float guide_walk_fraction = 1.F;
+        float guide_explore_radius = 0.F;
+
+        // Early rejection of states that cannot be on a plan (opt-in; empty reach_t = off). The end effectors' planar
+        // targets: reach_xy[(k * E + e) * 2 + {0, 1}] at the curve parameters reach_t[k] (increasing; linear between them,
+        // as the curve's positions are), E = reach_radius.size(). reach_radius[e]: an upper bound on the planar distance
+        // from the base point (the state joints reach_joints: base x, base y) to end effector e over every configuration,
+        // plus reach_margin. reach_reject: an exploration target whose base is farther than that from some end effector's
+        // target at the target's t is dropped before its steer (no projection, no collision checks). dead_speed (m/s, > 0;
+        // timed only): a new node is refused when, for some later knot k, the base cannot come within reach of an end
+        // effector's target there by due(reach_t[k]) + the window's late edge at this planar speed (an upper bound on the
+        // base's speed in any direction), from the node's arrival time.
+        std::vector<float> reach_t;
+        std::vector<float> reach_xy;
+        std::vector<float> reach_radius;
+        std::vector<std::size_t> reach_joints;
+        float reach_margin = 0.F;
+        bool reach_reject = false;
+        float dead_speed = 0.F;
+        // Reach-conditioned exploration (needs reach_t and the own base step): with this probability an exploration step's
+        // base x / y target is drawn uniformly from the bases within reach of every end effector's target at the step's
+        // new t (the intersection of the disks of radius reach_radius[e] + reach_margin; rejection sampling in the smallest,
+        // 64 tries, the own base step kept when none lands) instead of the node's base plus the own random step. 0: off.
+        float reach_sample_fraction = 0.F;
     };
 }  // namespace vamp::planning
