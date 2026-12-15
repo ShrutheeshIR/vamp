@@ -578,6 +578,7 @@ namespace vamp::planning
                         settings.guide_y[k - 1] + w * (settings.guide_y[k] - settings.guide_y[k - 1])};
             };
             std::size_t guide_steps = 0;     // diagnostics: walk steps whose target the guide moved
+            std::size_t fit_shrunk = 0;      // diagnostics: exploration steps shrunk to fit the window (time_step_fit)
             float guided_length = 0.F;       // the length of the current guided walk step (joints, guide move and t)
 
             // Greedy walk from `node` toward the region: one clamped LM step per added node.
@@ -1245,8 +1246,26 @@ namespace vamp::planning
                         }
 
                         target_array[ambient_dimension] = node_array[ambient_dimension] + t_move;
+                        float fit = 1.F;
+                        if (timed and settings.time_step_fit > 0.F)
+                        {
+                            // shrink the joint move to what the window still allows at the joint speeds
+                            const float avail = settings.time_step_fit *
+                                                (due_at(target_array[ambient_dimension]) + settings.time_tol - times[nearest_index]);
+                            const float need = travel_time(node_array, target_array);
+                            if (need > avail)
+                            {
+                                fit = (avail > 0.F and need > 0.F) ? avail / need : 0.F;
+                                for (auto j = 0U; j < ambient_dimension; ++j)
+                                {
+                                    target_array[j] = node_array[j] + (target_array[j] - node_array[j]) * fit;
+                                }
+                                fit_shrunk++;
+                            }
+                        }
+
                         target = Configuration(target_array.data());   // the array is padded to the SIMD width: read its first dimension values
-                        target_distance = std::min(dq, settings.range);
+                        target_distance = std::max(1e-4F, std::min(dq, settings.range) * fit);
                     }
                 }
 
@@ -1894,8 +1913,9 @@ namespace vamp::planning
             }
 
             // diagnostics (every run): extensions and walks that succeeded, and the base radius growth (0 unless base_step_grow)
-            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu\n",
-                         extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps);
+            std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu\n",
+                         extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps,
+                         fit_shrunk);
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }

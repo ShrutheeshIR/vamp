@@ -230,5 +230,11 @@ namespace vamp::planning
         // target's yaw toward it, by guide_gain of the angle left, capped by joint_speed[guide_yaw_joint] as above.
         std::vector<float> guide_yaw;
         std::size_t guide_yaw_joint = 0;
+
+        // Timed only, with the decoupled step (t_step_cap > 0); off by default (0). The exploration step's joint move is
+        // shrunk (every joint by one factor, t kept) so that its travel at the joint speeds fits time_step_fit x the time
+        // the window still allows: due(t_target) + time_tol - tau(nearest). Without it a step of `range` toward a random
+        // sample needs more time than the window leaves on most steps, and the node is refused.
+        float time_step_fit = 0.F;
     };
 }  // namespace vamp::planning
