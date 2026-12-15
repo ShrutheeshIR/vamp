@@ -551,6 +551,22 @@ namespace vamp::planning
             {
                 throw std::invalid_argument("base guide: guide_x / guide_y must match guide_t, and guide_joints must be two joint indices");
             }
+            const bool yaw_guided = guided and not settings.guide_yaw.empty();
+            if (yaw_guided and (settings.guide_yaw.size() != settings.guide_t.size() or
+                                settings.guide_yaw_joint + 1 >= ambient_dimension or not is_so2_cos(settings.guide_yaw_joint)))
+            {
+                throw std::invalid_argument("base guide: guide_yaw must match guide_t, and guide_yaw_joint must be the cos index of a continuous joint");
+            }
+            const auto guide_yaw_at = [&](float t) -> float
+            {
+                const auto &x = settings.guide_t;
+                const auto &y = settings.guide_yaw;
+                if (t <= x.front()) { return y.front(); }
+                if (t >= x.back()) { return y.back(); }
+                const auto k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                const float w = (t - x[k - 1]) / (x[k] - x[k - 1]);
+                return y[k - 1] + w * (y[k] - y[k - 1]);
+            };
             const auto guide_at = [&](float t) -> std::array<float, 2>
             {
                 const auto &x = settings.guide_t;
@@ -657,6 +673,24 @@ namespace vamp::planning
 
                                 next[j] = q[j] + d;
                                 extra2 += d * d * joint_weight2[j];
+                            }
+
+                            if (yaw_guided)
+                            {
+                                const std::size_t j = settings.guide_yaw_joint;
+                                const float a = std::atan2(q[j + 1], q[j]);
+                                float d = settings.guide_gain * std::remainder(guide_yaw_at(t_new) - a, 6.2831853F);
+                                if (timed)
+                                {
+                                    const float cap = settings.joint_speed[j] * due_dt / (1.F + settings.time_margin);
+                                    d = std::max(-cap, std::min(cap, d));
+                                }
+
+                                next[j] = std::cos(a + d);
+                                next[j + 1] = std::sin(a + d);
+                                // the chord of the (cos, sin) pair, in the planner's metric
+                                const float dc = next[j] - q[j], ds = next[j + 1] - q[j + 1];
+                                extra2 += dc * dc * joint_weight2[j] + ds * ds * joint_weight2[j + 1];
                             }
 
                             guide_steps++;

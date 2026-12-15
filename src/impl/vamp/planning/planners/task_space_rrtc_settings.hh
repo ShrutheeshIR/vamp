@@ -225,5 +225,10 @@ namespace vamp::planning
         std::vector<float> guide_y;
         std::vector<std::size_t> guide_joints;
         float guide_gain = 1.F;
+        // Base yaw guide (opt-in; empty = off): the base yaw (rad, unwrapped) at the curve parameters guide_t, for the
+        // continuous joint whose (cos, sin) pair starts at state index guide_yaw_joint. Each guided walk step turns the
+        // target's yaw toward it, by guide_gain of the angle left, capped by joint_speed[guide_yaw_joint] as above.
+        std::vector<float> guide_yaw;
+        std::size_t guide_yaw_joint = 0;
     };
 }  // namespace vamp::planning
