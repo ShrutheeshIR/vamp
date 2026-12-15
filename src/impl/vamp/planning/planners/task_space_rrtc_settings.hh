@@ -278,5 +278,8 @@ namespace vamp::planning
         // new t (the intersection of the disks of radius reach_radius[e] + reach_margin; rejection sampling in the smallest,
         // 64 tries, the own base step kept when none lands) instead of the node's base plus the own random step. 0: off.
         float reach_sample_fraction = 0.F;
+        // The disks' radius for the reach-conditioned draw alone (m; > 0), in place of reach_radius[e] + reach_margin: a
+        // tighter, empirical reach biases the draw without pruning anything (reach_reject and dead_speed keep reach_radius).
+        float reach_sample_radius = 0.F;
     };
 }  // namespace vamp::planning

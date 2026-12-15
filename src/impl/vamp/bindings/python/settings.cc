@@ -98,7 +98,8 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("reach_margin", &vp::TaskSpaceRRTCSettings::reach_margin)
         .def_rw("reach_reject", &vp::TaskSpaceRRTCSettings::reach_reject)
         .def_rw("dead_speed", &vp::TaskSpaceRRTCSettings::dead_speed)
-        .def_rw("reach_sample_fraction", &vp::TaskSpaceRRTCSettings::reach_sample_fraction);
+        .def_rw("reach_sample_fraction", &vp::TaskSpaceRRTCSettings::reach_sample_fraction)
+        .def_rw("reach_sample_radius", &vp::TaskSpaceRRTCSettings::reach_sample_radius);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())

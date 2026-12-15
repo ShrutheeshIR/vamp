@@ -1359,7 +1359,12 @@ namespace vamp::planning
                                 if (settings.reach_radius[e] < settings.reach_radius[smallest]) { smallest = e; }
                             }
                             const auto c0 = reach_center(smallest, t_new);
-                            const float r0 = settings.reach_radius[smallest] + settings.reach_margin;
+                            const auto draw_radius = [&](std::size_t e)
+                            {
+                                return settings.reach_sample_radius > 0.F ? settings.reach_sample_radius
+                                                                          : settings.reach_radius[e] + settings.reach_margin;
+                            };
+                            const float r0 = draw_radius(smallest);
                             for (std::size_t attempt = 0; attempt < 64 and not reach_drawn; ++attempt)
                             {
                                 const float rr = r0 * std::sqrt(xorshift01(base_state));
@@ -1369,7 +1374,7 @@ namespace vamp::planning
                                 for (std::size_t e = 0; e < reach_E and inside; ++e)
                                 {
                                     const auto c = reach_center(e, t_new);
-                                    const float r = settings.reach_radius[e] + settings.reach_margin;
+                                    const float r = draw_radius(e);
                                     inside = (bx - c[0]) * (bx - c[0]) + (by - c[1]) * (by - c[1]) <= r * r;
                                 }
                                 if (inside)
