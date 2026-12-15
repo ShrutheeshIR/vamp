@@ -1288,7 +1288,8 @@ namespace vamp::planning
                         // move (the projected endpoint), and the yaw of each, with the arm step length, the status and the failure
                         const auto na = Configuration(buffer_index(nearest_index)).to_array();
                         const auto ta = target.to_array();
-                        const auto ea = extension.endpoint().to_array();
+                        // a trapped steer may return no waypoints: its endpoint is the node itself
+                        const auto ea = extension.waypoints.empty() ? na : extension.endpoint().to_array();
                         const float xy_s = std::hypot(ta[0] - na[0], ta[1] - na[1]);
                         sampled_base_xy[0] = ta[0];
                         sampled_base_xy[1] = ta[1];
