@@ -241,6 +241,9 @@ namespace vamp::planning
         // base x / y move toward the guide at the step's new t (plus the own base step's random move, as without it), and its
         // yaw toward the yaw guide when there is one, each capped by the joint speed over the step's scheduled time when timed.
         bool guide_explore = false;
+        // The fraction of exploration steps guided (the rest keep their random base step alone), so the exploration's
+        // base stays unbiased on some steps. 1 (the default): every step.
+        float guide_explore_fraction = 1.F;
 
         // Timed only; 0 by default. The early edge of every node's window moves in by this much (s): a node is placed no
         // earlier than due - time_tol + time_early_margin. A waypoint between two nodes gets its time by interpolation,

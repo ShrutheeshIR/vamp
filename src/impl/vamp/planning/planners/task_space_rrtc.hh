@@ -1248,7 +1248,8 @@ namespace vamp::planning
                         }
 
                         target_array[ambient_dimension] = node_array[ambient_dimension] + t_move;
-                        if (guided and settings.guide_explore and own_base_step)
+                        if (guided and settings.guide_explore and own_base_step and
+                            (settings.guide_explore_fraction >= 1.F or xorshift01(base_state) < settings.guide_explore_fraction))
                         {
                             // the base heads for the guide at the new t (on top of its random own step), yaw for the yaw guide
                             const float t_new = target_array[ambient_dimension];
