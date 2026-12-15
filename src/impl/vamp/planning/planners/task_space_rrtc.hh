@@ -356,7 +356,8 @@ namespace vamp::planning
                             // walk node: the earlier of the offset-based time and the parent's time plus travel, never below the
                             // window's lower edge (due - time_tol)
                             const float travel_w = travel_time(p_array, c_array);
-                            tau = std::max(due_c - settings.time_tol, std::min(tau, times[parent] + travel_w));
+                            tau = std::max(due_c - settings.time_tol + settings.time_early_margin,
+                                           std::min(tau, times[parent] + travel_w));
                         }
                         // clamp the arrival to the earliest time the parent can reach (never before the parent's time plus the
                         // travel); refused only when that time is beyond the window
@@ -878,7 +879,7 @@ namespace vamp::planning
                     if (not reuse)
                     {
                         const float u = xorshift01(tau_state);
-                        shared_offset = std::min(-settings.time_tol + time_w * u, settings.time_offset_cap);
+                        shared_offset = std::min(-settings.time_tol + settings.time_early_margin + time_w * u, settings.time_offset_cap);
                     }
 
                     time_offset = shared_offset;

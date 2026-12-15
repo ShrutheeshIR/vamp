@@ -86,7 +86,8 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("guide_yaw", &vp::TaskSpaceRRTCSettings::guide_yaw)
         .def_rw("guide_yaw_joint", &vp::TaskSpaceRRTCSettings::guide_yaw_joint)
         .def_rw("time_step_fit", &vp::TaskSpaceRRTCSettings::time_step_fit)
-        .def_rw("guide_explore", &vp::TaskSpaceRRTCSettings::guide_explore);
+        .def_rw("guide_explore", &vp::TaskSpaceRRTCSettings::guide_explore)
+        .def_rw("time_early_margin", &vp::TaskSpaceRRTCSettings::time_early_margin);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())
