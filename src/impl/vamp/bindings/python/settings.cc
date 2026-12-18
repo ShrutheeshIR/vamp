@@ -101,7 +101,10 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("reach_sample_fraction", &vp::TaskSpaceRRTCSettings::reach_sample_fraction)
         .def_rw("reach_sample_radius", &vp::TaskSpaceRRTCSettings::reach_sample_radius)
         .def_rw("speed_box", &vp::TaskSpaceRRTCSettings::speed_box)
-        .def_rw("speed_box_scale", &vp::TaskSpaceRRTCSettings::speed_box_scale);
+        .def_rw("speed_box_scale", &vp::TaskSpaceRRTCSettings::speed_box_scale)
+        .def_rw("walk_dt", &vp::TaskSpaceRRTCSettings::walk_dt)
+        .def_rw("parent_k", &vp::TaskSpaceRRTCSettings::parent_k)
+        .def_rw("rewire", &vp::TaskSpaceRRTCSettings::rewire);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())

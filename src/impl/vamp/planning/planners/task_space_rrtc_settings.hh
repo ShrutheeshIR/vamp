@@ -291,5 +291,22 @@ namespace vamp::planning
         // the clamped joints are held and the step solved again on the free joints (clamp-and-resolve).
         int speed_box = 0;
         float speed_box_scale = 1.F;
+
+        // P2, clock-sized walk step (timed only, with walk_advance_t_only; 0 = off, the default). Each goal-walk step's t is
+        // set so that due(t_new) - tau(node) = walk_dt (s), the largest such t (through a pause of the schedule), instead of a
+        // step of walk_range in the metric; when the node is so early that this t would not advance, due(t_new) - due(t_node)
+        // = walk_dt instead. stop_waypoints still cut the step, and the step's length is not capped by `range`.
+        float walk_dt = 0.F;
+
+        // P3, RRT*-lite by arrival time (timed only; 0 = off, the default). When a node is added, its parent is the one among
+        // the parent_k nearest tree nodes (and the proposed parent) that gives the earliest arrival, tau_parent + travel,
+        // among those whose edge to the node passes lp.validate (the constrained trace and its collision checks), whose t is
+        // not above the node's and with no stop waypoint strictly between; the node then arrives at that earliest time,
+        // floored at its window's early edge (due - time_tol + time_early_margin), instead of at due + the drawn offset.
+        // rewire (needs monotone_t): afterwards each of those neighbours with a higher t whose arrival through the new node
+        // is earlier by more than 1e-4 s takes the new node as its parent (edge validated); its subtree keeps its times,
+        // which stay feasible since the parent only arrives earlier.
+        std::size_t parent_k = 0;
+        bool rewire = false;
     };
 }  // namespace vamp::planning

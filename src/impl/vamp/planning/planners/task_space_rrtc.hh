@@ -407,6 +407,40 @@ namespace vamp::planning
             bool time_refused_last = false;
             std::size_t reparent_tried = 0;
             std::size_t reparent_ok = 0;
+            // P3 (settings.parent_k): the k nearest tree nodes of a new node, its best parent by arrival time, and rewiring
+            const bool star = settings.parent_k > 0;
+            if (star and not timed)
+            {
+                throw std::invalid_argument("parent_k needs timing (joint_speed)");
+            }
+            if (settings.rewire and (not star or not settings.monotone_t))
+            {
+                throw std::invalid_argument("rewire needs parent_k > 0 and monotone_t");
+            }
+            std::vector<std::pair<std::size_t, float>> star_near;
+            std::vector<std::pair<float, std::size_t>> star_order;
+            std::size_t star_queries = 0;     // diagnostics: nodes whose parent was searched
+            std::size_t star_validates = 0;   // edges validated for a better parent
+            std::size_t star_reparented = 0;  // nodes that took a parent other than the proposed one
+            std::size_t star_rescued = 0;     // and of those, nodes the proposed parent could not have reached in the window
+            std::size_t rewire_validates = 0; // edges validated for rewiring
+            std::size_t rewired = 0;          // neighbours rewired through a new node
+            // no stop waypoint strictly between curve parameters a <= b (the chain from a to b would skip it)
+            const auto no_waypoint_between = [&](float a, float b) -> bool
+            {
+                if constexpr (Traits::extra > 0)
+                {
+                    const auto &sw = settings.stop_waypoints;
+                    if (sw.empty()) { return true; }
+                    const auto it = std::upper_bound(sw.begin(), sw.end(), a + 1e-6F);
+                    return it == sw.end() or *it >= b - 1e-6F;
+                }
+                else
+                {
+                    return true;
+                }
+            };
+
             const auto add_node = [&](const Configuration &c, std::size_t parent) -> std::optional<std::size_t>
             {
                 time_refused_last = false;
@@ -430,6 +464,45 @@ namespace vamp::planning
                     {
                         const float due_c = due_at(c_array[ambient_dimension]);
                         tau = due_c + time_offset;
+                        if constexpr (Traits::extra > 0)
+                        {
+                            if (star)
+                            {
+                                // P3: the parent with the earliest arrival among the k nearest (validated), and the earliest
+                                // arrival itself (the clamp below raises tau to it, floored at the window's early edge)
+                                star_queries++;
+                                const float t_c = c_array[ambient_dimension];
+                                const auto proposed = Configuration(buffer_index(parent)).to_array();
+                                const float arrive0 = times[parent] + travel_time(proposed, c_array);
+                                tree.nearest(star_near, c_array.data(), settings.parent_k);
+                                star_order.clear();
+                                for (const auto &[idx, d] : star_near)
+                                {
+                                    if (idx == parent) { continue; }
+                                    const float *ip = buffer_index(idx);
+                                    if (ip[ambient_dimension] > t_c + 1e-6F or not no_waypoint_between(ip[ambient_dimension], t_c)) { continue; }
+                                    const float arrive = times[idx] + travel_time(Configuration(ip).to_array(), c_array);
+                                    if (arrive < arrive0 - 1e-4F) { star_order.emplace_back(arrive, idx); }
+                                }
+
+                                std::sort(star_order.begin(), star_order.end());
+                                for (const auto &[arrive, idx] : star_order)
+                                {
+                                    star_validates++;
+                                    if (lp.validate(Configuration(buffer_index(idx)), c, environment))
+                                    {
+                                        const float limit = settings.time_clamp_limit < 0.F ? settings.time_tol : settings.time_clamp_limit;
+                                        if (arrive0 - due_c > limit and arrive - due_c <= limit) { star_rescued++; }
+                                        star_reparented++;
+                                        parent = idx;
+                                        break;
+                                    }
+                                }
+
+                                tau = due_c - settings.time_tol + settings.time_early_margin;
+                            }
+                        }
+
                         const auto p_array = Configuration(buffer_index(parent)).to_array();
                         if (settings.walk_travel_arrival and time_in_walk)
                         {
@@ -563,6 +636,41 @@ namespace vamp::planning
 
                 if constexpr (Traits::extra > 0)
                 {
+                    if (settings.rewire and free_index > 0)
+                    {
+                        // P3 rewire: neighbours ahead in t that arrive earlier through the new node (star_near: its k nearest,
+                        // queried before it was inserted)
+                        const float t_c = ptr[ambient_dimension];
+                        const auto c_arr = c.to_array();
+                        for (const auto &[n, d] : star_near)
+                        {
+                            if (n == 0 or n == parent) { continue; }
+                            const float *np = buffer_index(n);
+                            const float t_n = np[ambient_dimension];
+                            if (not(t_n > t_c + 1e-4F) or not no_waypoint_between(t_c, t_n)) { continue; }
+                            const auto n_arr = Configuration(np).to_array();
+                            const float early_n = due_at(t_n) - settings.time_tol + settings.time_early_margin;
+                            const float new_tau = std::max(early_n, tau + travel_time(c_arr, n_arr));
+                            if (not(new_tau < times[n] - 1e-4F)) { continue; }
+                            // never make an ancestor of the new node its child (t is non-decreasing along the tree's edges
+                            // up to the steer's tolerance, so the walk up stops well below t_n)
+                            bool ancestor = false;
+                            for (std::size_t a = parent; ; a = parents[a])
+                            {
+                                if (a == n) { ancestor = true; break; }
+                                if (a == 0 or buffer_index(a)[ambient_dimension] < t_n - 0.01F) { break; }
+                            }
+
+                            if (ancestor) { continue; }
+                            rewire_validates++;
+                            if (not lp.validate(Configuration(ptr), Configuration(np), environment)) { continue; }
+                            parents[n] = free_index;
+                            times[n] = new_tau;
+                            rewired++;
+                            if (std::abs(t_n - t_front) <= 1e-4F and new_tau < times[frontier_index]) { frontier_index = n; }
+                        }
+                    }
+
                     if (ptr[ambient_dimension] > t_front or free_index == 0)
                     {
                         t_front = ptr[ambient_dimension];
@@ -583,6 +691,24 @@ namespace vamp::planning
             {
                 throw std::invalid_argument("speed_box: 1 (scheduled dt) or 2 (window dt), and needs timing (joint_speed)");
             }
+            // P2 (settings.walk_dt): the largest curve parameter whose scheduled time is at most s
+            const bool clock_walk = settings.walk_dt > 0.F;
+            if (clock_walk and not(timed and Traits::extra > 0 and settings.walk_advance_t_only))
+            {
+                throw std::invalid_argument("walk_dt needs timing (joint_speed) and walk_advance_t_only");
+            }
+            const auto due_inverse = [&](float s) -> float
+            {
+                const auto &x = settings.due_t;
+                const auto &y = settings.due_s;
+                const auto k = static_cast<std::size_t>(std::upper_bound(y.begin(), y.end(), s) - y.begin());
+                if (k == 0) { return x.front(); }
+                if (k >= y.size()) { return x.back(); }
+                const float w = (s - y[k - 1]) / (y[k] - y[k - 1]);
+                return x[k - 1] + w * (x[k] - x[k - 1]);
+            };
+            std::size_t clock_steps = 0;       // diagnostics: walk steps sized by the clock
+            std::size_t clock_early = 0;       // and those whose node was so early that the step was sized from due(t_node)
             std::size_t box_steers = 0;        // diagnostics: steers run with a step box
             std::size_t box_zero = 0;          // and those whose dt was <= 0 (a box of zero width)
             const auto set_box = [&](std::size_t from_index, float t_target)
@@ -744,11 +870,13 @@ namespace vamp::planning
                     }
 
                     Lane next = q;
+                    [[maybe_unused]] float clock_len = 0.F;   // P2: the step's length in t (weighted), set with the step's t
                     float norm2 = 0.F;
                     if (not(Traits::extra > 0 and settings.walk_advance_t_only))
                     {
                         // The kernel cache holds the Jacobian at `block`: take the LM step from it.
                         Block proposed = block;
+                        if (star) { region.squared_error(block); }   // P3: a validate in add_node may have used the caches
                         region.step_in_place(proposed);
                         for (auto j = 0U; j < ambient_dimension; ++j)
                         {
@@ -786,12 +914,28 @@ namespace vamp::planning
                     {
                         // the same fraction of the way to the end of the curve
                         next[ambient_dimension] = q[ambient_dimension] + parameter_delta * clamp;
+                        if (clock_walk)
+                        {
+                            // P2: the step's t is where the schedule reaches the node's arrival plus walk_dt
+                            float t_new = due_inverse(times[current] + settings.walk_dt);
+                            if (not(t_new > q[ambient_dimension] + 1e-6F))
+                            {
+                                t_new = due_inverse(due_at(q[ambient_dimension]) + settings.walk_dt);
+                                clock_early++;
+                            }
+
+                            next[ambient_dimension] = std::min(1.F, std::max(q[ambient_dimension], t_new));
+                            clock_steps++;
+                        }
+
                         if (not settings.stop_waypoints.empty())
                         {
                             const auto &sw = settings.stop_waypoints;
                             const auto it = std::upper_bound(sw.begin(), sw.end(), q[ambient_dimension] + 1e-6F);
                             if (it != sw.end() and next[ambient_dimension] > *it) { next[ambient_dimension] = *it; }
                         }
+
+                        clock_len = parameter_weight * (next[ambient_dimension] - q[ambient_dimension]);
 
                         const bool pull = guided and (settings.guide_walk_fraction >= 1.F or
                                                       (settings.guide_walk_fraction > 0.F and
@@ -838,7 +982,7 @@ namespace vamp::planning
                             }
 
                             guide_steps++;
-                            const float stepped = std::min(norm, walk_range);
+                            const float stepped = clock_walk ? clock_len : std::min(norm, walk_range);
                             guided_length = std::sqrt(stepped * stepped + extra2);
                         }
                     }
@@ -850,10 +994,18 @@ namespace vamp::planning
                         // every extension of a constrained RRT does (with the continuity and collision checks), and
                         // returns the chain of on-manifold waypoints. The walk then judges the chain's endpoint.
                         const Configuration target(next);
-                        const float step_length = guided_step ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
+                        float step_length = guided_step ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
+                        float steer_range = settings.range;
+                        if (clock_walk)
+                        {
+                            // P2: the whole clock-sized step (no cap by range): the steer reaches for the target itself
+                            step_length = std::max(1e-6F, guided_step ? guided_length : clock_len);
+                            steer_range = std::max(settings.range, 2.F * step_length);
+                        }
+
                         set_box(current, next[ambient_dimension]);
                         const auto extension = lp.steer(
-                            Configuration(buffer_index(current)), target, step_length, settings.range, true, environment);
+                            Configuration(buffer_index(current)), target, step_length, steer_range, true, environment);
                         clear_box();
                         walk_steps++;
                         walk_failures[failure_index(extension)]++;
@@ -2157,10 +2309,12 @@ namespace vamp::planning
             std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu guide_explores=%zu reach_rejects=%zu dead_rejects=%zu reach_samples=%zu reach_sample_empty=%zu proj_iters_all=%zu proj_n_all=%zu\n",
                          extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps,
                          fit_shrunk, guide_explores, reach_rejects, dead_rejects, reach_samples, reach_sample_empty, proj_iters_all, proj_n_all);
-            if (settings.speed_box != 0)
+            if (settings.speed_box != 0 or clock_walk or star)
             {
                 // planner-study counters (printed only when one of its settings is on, so the default output is unchanged)
-                std::fprintf(stderr, "STUDY box_steers=%zu box_zero=%zu\n", box_steers, box_zero);
+                std::fprintf(stderr, "STUDY box_steers=%zu box_zero=%zu clock_steps=%zu clock_early=%zu star_queries=%zu star_validates=%zu "
+                             "star_reparented=%zu star_rescued=%zu rewire_validates=%zu rewired=%zu\n", box_steers, box_zero,
+                             clock_steps, clock_early, star_queries, star_validates, star_reparented, star_rescued, rewire_validates, rewired);
             }
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
