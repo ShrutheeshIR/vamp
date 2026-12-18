@@ -305,7 +305,9 @@ namespace vamp::planning
         // floored at its window's early edge (due - time_tol + time_early_margin), instead of at due + the drawn offset.
         // rewire (needs monotone_t): afterwards each of those neighbours with a higher t whose arrival through the new node
         // is earlier by more than 1e-4 s takes the new node as its parent (edge validated); its subtree keeps its times,
-        // which stay feasible since the parent only arrives earlier.
+        // which stay feasible since the parent only arrives earlier. Nodes now sit at their window's early edge, so a waypoint
+        // between two nodes (interpolated time) can fall early when the schedule bends: use it with stop_waypoints (a node at
+        // every waypoint) and time_early_margin > 0 (a short local check without them failed the scorer's TIMING rule).
         std::size_t parent_k = 0;
         bool rewire = false;
     };
