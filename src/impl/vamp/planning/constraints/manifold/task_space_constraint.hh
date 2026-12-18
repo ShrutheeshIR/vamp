@@ -52,6 +52,15 @@ namespace vamp::planning::constraint
             }
         }
 
+        // Moves end-effector i's reference frame (wTr, world frame) without building a new constraint: the next solve uses it.
+        void set_world_to_reference(std::size_t i, const Transform &world_to_reference) noexcept
+        {
+            for (auto j = 0U; j < 7; ++j)
+            {
+                input.wTr[i * 7 + j] = Row::fill(world_to_reference[j]);
+            }
+        }
+
     private:
         friend Base;
 

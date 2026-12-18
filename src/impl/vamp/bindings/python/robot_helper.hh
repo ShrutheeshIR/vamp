@@ -67,6 +67,21 @@ VAMP_DEFINE_HAS_METHOD(set_radius)
 VAMP_DEFINE_HAS_METHOD(n_eef)
 VAMP_DEFINE_HAS_METHOD(n_closed_loops)
 VAMP_DEFINE_HAS_METHOD(n_cuboids)
+// eef_spheres_in_collision is a function template on the SIMD width, so the plain has-method check (which names the
+// function without arguments) cannot see it. Detect it at the width this build uses.
+template <typename T, typename = void>
+struct has_eef_spheres_in_collision : std::false_type
+{
+};
+
+template <typename T>
+struct has_eef_spheres_in_collision<T, std::void_t<decltype(&T::template eef_spheres_in_collision<vamp::FloatVectorWidth>)>>
+  : std::true_type
+{
+};
+
+template <typename T>
+constexpr bool has_eef_spheres_in_collision_v = has_eef_spheres_in_collision<T>::value;
 
 // Robots with generated optional kinematics (center-of-mass, lead-screw, twist-Jacobian)
 // declare `static constexpr bool has_<kernel>`.
@@ -252,6 +267,16 @@ namespace vamp::binding
         {
             return a;
         }
+    };
+
+    // Number of pose inputs of a robot's generated eef_spheres_in_collision<rake>: read from its signature.
+    template <typename F>
+    struct EefSpheresInputs;
+    template <std::size_t R, std::size_t N>
+    struct EefSpheresInputs<bool (*)(
+        const vamp::collision::Environment<vamp::FloatVector<R>> &, const std::array<vamp::FloatVector<R>, N> &) noexcept>
+    {
+        static constexpr std::size_t value = N;
     };
 
     template <typename Robot, typename Input>
@@ -645,6 +670,49 @@ namespace vamp::binding
             }
         }
 
+        // Collision of the end-effectors' spheres with the environment. poses: one row per pose, each row in the layout
+        // of the generated eef_spheres_in_collision (end-effector poses, then finger values). Poses are packed into SIMD
+        // lanes, `rake` at a time. Returns true if any pose collides.
+        static auto eef_spheres_in_collision(const std::vector<std::vector<float>> &poses, const Env &env) -> bool
+        {
+            using Fv = vamp::FloatVector<rake>;
+            constexpr std::size_t n_inputs =
+                EefSpheresInputs<decltype(&Robot::template eef_spheres_in_collision<rake>)>::value;
+            if (poses.empty())
+            {
+                return false;
+            }
+            for (const auto &row : poses)
+            {
+                if (row.size() != n_inputs)
+                {
+                    throw std::invalid_argument(
+                        "eef_spheres_in_collision: each pose needs " + std::to_string(n_inputs) + " values, got " +
+                        std::to_string(row.size()));
+                }
+            }
+            const auto environment = make_environment<Robot>(env);
+            for (std::size_t first = 0; first < poses.size(); first += rake)
+            {
+                std::array<Fv, n_inputs> x;
+                for (std::size_t k = 0; k < n_inputs; ++k)
+                {
+                    // Lanes past the last pose repeat the last pose, so every lane holds a valid pose.
+                    std::array<float, rake> lanes{};
+                    for (std::size_t lane = 0; lane < rake; ++lane)
+                    {
+                        lanes[lane] = poses[std::min(first + lane, poses.size() - 1)][k];
+                    }
+                    x[k] = Fv(lanes.data());
+                }
+                if (Robot::template eef_spheres_in_collision<rake>(environment, x))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         static auto debug(const Cfg &c, const Env &env) -> typename Robot::Debug
         {
             return Robot::fkcc_debug(make_environment<Robot>(env), Input::template block<rake>(c));
@@ -981,6 +1049,17 @@ namespace vamp::binding
         bind_robot_methods<TA>(submodule);
         bind_robot_methods<TC>(submodule);
 
+        if constexpr (has_eef_spheres_in_collision_v<Robot>)
+        {
+            submodule.def(
+                "eef_spheres_in_collision",
+                &TA::eef_spheres_in_collision,
+                "poses"_a,
+                "environment"_a,
+                "Are any of the end-effector poses (one row per pose: each end-effector's 12 pose values, then the "
+                "finger values) in collision with the environment? Returns True if any pose collides.");
+        }
+
         if constexpr (
             has_n_eef_v<Robot> or has_n_closed_loops_v<Robot> or robot_has_com_v<Robot> or
             robot_has_lead_screw_v<Robot> or robot_has_twist_v<Robot>)
@@ -1020,6 +1099,22 @@ namespace vamp::binding
                                      "world_to_reference"_a,
                                      "lower"_a,
                                      "upper"_a);
+
+                tsc_k.def(
+                    "set_world_to_reference",
+                    [](TSC &t, std::size_t eef, const Transform &world_to_reference)
+                    {
+                        if (eef >= Robot::n_eef)
+                        {
+                            throw std::invalid_argument(
+                                "set_world_to_reference: end-effector index " + std::to_string(eef) + " out of range");
+                        }
+                        t.set_world_to_reference(eef, world_to_reference);
+                    },
+                    "eef"_a,
+                    "world_to_reference"_a,
+                    "Replace end-effector `eef`'s reference frame (world_to_reference, (qw, qx, qy, qz, x, y, z)) in place. "
+                    "Lets one constraint be reused across IK starts whose base, and so the reference, differs.");
 
                 if constexpr (Robot::n_eef == 1)
                 {
