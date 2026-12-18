@@ -99,7 +99,9 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("reach_reject", &vp::TaskSpaceRRTCSettings::reach_reject)
         .def_rw("dead_speed", &vp::TaskSpaceRRTCSettings::dead_speed)
         .def_rw("reach_sample_fraction", &vp::TaskSpaceRRTCSettings::reach_sample_fraction)
-        .def_rw("reach_sample_radius", &vp::TaskSpaceRRTCSettings::reach_sample_radius);
+        .def_rw("reach_sample_radius", &vp::TaskSpaceRRTCSettings::reach_sample_radius)
+        .def_rw("speed_box", &vp::TaskSpaceRRTCSettings::speed_box)
+        .def_rw("speed_box_scale", &vp::TaskSpaceRRTCSettings::speed_box_scale);
 
     nb::class_<vp::AORRTCSettings>(pymodule, "AORRTCSettings")
         .def(nb::init<>())
@@ -204,6 +206,7 @@ void vamp::binding::init_settings(nanobind::module_ &pymodule)
         .def_rw("max_iterations", &vc::ConstraintSettings::max_iterations)
         .def_rw("metric_weights", &vc::ConstraintSettings::metric_weights)
         .def_rw("proj_step_scale", &vc::ConstraintSettings::proj_step_scale)
+        .def_rw("resolve_passes", &vc::ConstraintSettings::resolve_passes)
         .def_rw("perturbation_scale", &vc::ConstraintSettings::perturbation_scale)
         .def_rw("emit_all_waypoints", &vc::ConstraintSettings::emit_all_waypoints)
         .def_rw("clamp_parameter_to_target", &vc::ConstraintSettings::clamp_parameter_to_target)

@@ -281,5 +281,15 @@ namespace vamp::planning
         // The disks' radius for the reach-conditioned draw alone (m; > 0), in place of reach_radius[e] + reach_margin: a
         // tighter, empirical reach biases the draw without pruning anything (reach_reject and dead_speed keep reach_radius).
         float reach_sample_radius = 0.F;
+
+        // P1, bounded projection (timed only, with a projecting local planner; 0 = off, the default). Before every exploration
+        // and goal-walk steer, the projection gets a step box around the node it starts from (ConstraintSet::set_step_box):
+        // joint j may move at most joint_speed[j] x dt x speed_box_scale / (1 + time_margin) (the yaw by its angle), so the
+        // steer looks for an endpoint the robot can reach in time instead of one add_node refuses. dt is, by speed_box:
+        // 1, the schedule's time for the step, due(t_target) - due(t_node); 2, the time the window still allows,
+        // due(t_target) + the clamp limit (time_clamp_limit, or time_tol) - tau(node). With ConstraintSettings::resolve_passes
+        // the clamped joints are held and the step solved again on the free joints (clamp-and-resolve).
+        int speed_box = 0;
+        float speed_box_scale = 1.F;
     };
 }  // namespace vamp::planning

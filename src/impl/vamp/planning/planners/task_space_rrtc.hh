@@ -578,6 +578,48 @@ namespace vamp::planning
                 return free_index++;
             };
 
+            // P1 (settings.speed_box): the step box of the next steer from node `from_index` toward curve parameter t_target
+            if (settings.speed_box != 0 and (not timed or settings.speed_box < 0 or settings.speed_box > 2))
+            {
+                throw std::invalid_argument("speed_box: 1 (scheduled dt) or 2 (window dt), and needs timing (joint_speed)");
+            }
+            std::size_t box_steers = 0;        // diagnostics: steers run with a step box
+            std::size_t box_zero = 0;          // and those whose dt was <= 0 (a box of zero width)
+            const auto set_box = [&](std::size_t from_index, float t_target)
+            {
+                if constexpr (LocalPlanner::projecting and Traits::extra > 0)
+                {
+                    if (settings.speed_box == 0)
+                    {
+                        return;
+                    }
+
+                    const float *from = buffer_index(from_index);
+                    const float clamp_limit = settings.time_clamp_limit < 0.F ? settings.time_tol : settings.time_clamp_limit;
+                    float dt = (settings.speed_box == 1) ? due_at(t_target) - due_at(from[ambient_dimension])
+                                                         : due_at(t_target) + clamp_limit - times[from_index];
+                    if (not(dt > 0.F)) { dt = 0.F; box_zero++; }
+                    dt *= settings.speed_box_scale / (1.F + settings.time_margin);
+                    std::array<float, ambient_dimension> center, half;
+                    for (auto j = 0U; j < ambient_dimension; ++j)
+                    {
+                        center[j] = from[j];
+                        const float v = settings.joint_speed[j];
+                        half[j] = (v > 0.F) ? v * dt : -1.F;
+                    }
+
+                    lp.constraints.set_step_box(center.data(), half.data());
+                    box_steers++;
+                }
+            };
+            const auto clear_box = [&]()
+            {
+                if constexpr (LocalPlanner::projecting and Traits::extra > 0)
+                {
+                    if (settings.speed_box != 0) { lp.constraints.clear_step_box(); }
+                }
+            };
+
             using Lane = std::array<float, dimension>;
             const auto load = [&buffer_index](std::size_t index) -> Lane
             {
@@ -809,8 +851,10 @@ namespace vamp::planning
                         // returns the chain of on-manifold waypoints. The walk then judges the chain's endpoint.
                         const Configuration target(next);
                         const float step_length = guided_step ? std::min(guided_length, settings.range) : std::min(norm, settings.range);
+                        set_box(current, next[ambient_dimension]);
                         const auto extension = lp.steer(
                             Configuration(buffer_index(current)), target, step_length, settings.range, true, environment);
+                        clear_box();
                         walk_steps++;
                         walk_failures[failure_index(extension)]++;
                         if (static_cast<std::size_t>(lp.diagnostics().failure) == 0 and extension.status != SteerStatus::Trapped and
@@ -1456,13 +1500,16 @@ namespace vamp::planning
 
                 const auto extension = [&]
                 {
-                    return lp.steer(
+                    if constexpr (Traits::extra > 0) { set_box(nearest_index, target.to_array()[ambient_dimension]); }
+                    auto ext = lp.steer(
                         Configuration(buffer_index(nearest_index)),
                         target,
                         target_distance,
                         settings.range,
                         true,
                         environment);
+                    clear_box();
+                    return ext;
                 }();
                 explore_failures[failure_index(extension)]++;
                 if constexpr (Traits::extra > 0)
@@ -1659,6 +1706,7 @@ namespace vamp::planning
                         }
                         attempts++;
                         reparent_tried++;
+                        if constexpr (Traits::extra > 0) { set_box(anc, target.to_array()[ambient_dimension]); }
                         const auto alt = lp.steer(
                             Configuration(buffer_index(anc)),
                             target,
@@ -1666,6 +1714,7 @@ namespace vamp::planning
                             settings.range,
                             true,
                             environment);
+                        clear_box();
                         if (alt.status == SteerStatus::Trapped or alt.status == SteerStatus::Rejected)
                         {
                             continue;
@@ -2108,6 +2157,11 @@ namespace vamp::planning
             std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu guide_steps=%zu fit_shrunk=%zu guide_explores=%zu reach_rejects=%zu dead_rejects=%zu reach_samples=%zu reach_sample_empty=%zu proj_iters_all=%zu proj_n_all=%zu\n",
                          extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection, guide_steps,
                          fit_shrunk, guide_explores, reach_rejects, dead_rejects, reach_samples, reach_sample_empty, proj_iters_all, proj_n_all);
+            if (settings.speed_box != 0)
+            {
+                // planner-study counters (printed only when one of its settings is on, so the default output is unchanged)
+                std::fprintf(stderr, "STUDY box_steers=%zu box_zero=%zu\n", box_steers, box_zero);
+            }
             result.size.emplace_back(walk_steps);
             for (const auto c : dt_ahead) { result.size.emplace_back(c); }
             for (const auto c : dt_behind) { result.size.emplace_back(c); }

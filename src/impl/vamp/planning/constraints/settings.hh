@@ -93,5 +93,12 @@ namespace vamp::planning::constraint
         // Jacobian columns by s_j before the solver and the resulting gradient by s_j after.
         // Empty (default) = unweighted (s_j = 1).
         std::vector<float> proj_step_scale;
+
+        // Bounded projection (opt-in; 0, the default, keeps the plain clamp). With the stacked step (`stacked`), each
+        // iteration's step is clamped to the joint limits and to the step box (ConstraintSet::set_step_box, if set), and
+        // then solved again with the clamped joints held at their clamped values and the error they leave handed to the
+        // free joints, up to this many times (each pass fixes the joints the last one clamped). The yaw (cos, sin) pairs
+        // are clamped to the box but never held. Without `stacked` only the box clamp applies.
+        std::size_t resolve_passes = 0;
     };
 }  // namespace vamp::planning::constraint

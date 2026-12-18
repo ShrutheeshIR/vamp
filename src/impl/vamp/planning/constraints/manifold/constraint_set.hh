@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -88,6 +89,27 @@ namespace vamp::planning::constraint
         auto last_projection() const noexcept -> const ProjectionDiagnostics &
         {
             return last_projection_;
+        }
+
+        // Step box (opt-in, off until set): every projection step keeps joint j within half[j] of center[j] (a negative
+        // half leaves the joint free), by clamping after the step (and, with ConstraintSettings::resolve_passes and the
+        // stacked step, solving again on the free joints). For a yaw (cos, sin) pair, half at the cos index bounds the
+        // angle from the center's and the sin entry is ignored. Mutable like the caches: one set per thread.
+        void set_step_box(const float *center, const float *half) const noexcept
+        {
+            std::copy_n(center, Robot::dimension, box_center_.begin());
+            std::copy_n(half, Robot::dimension, box_half_.begin());
+            box_on_ = true;
+        }
+
+        void clear_step_box() const noexcept
+        {
+            box_on_ = false;
+        }
+
+        auto step_box_on() const noexcept -> bool
+        {
+            return box_on_;
         }
 
         // Hand the constraints the per-lane curve parameter of the states about to be projected or checked (see
@@ -221,6 +243,8 @@ namespace vamp::planning::constraint
             {
                 c->step(q, settings_.method, settings_.descend_rate);
             }
+
+            apply_box(q);
         }
 
         // Iteratively project every lane of q onto the manifold. Returns false if any lane
@@ -399,6 +423,12 @@ namespace vamp::planning::constraint
                 }
 
                 const bool step_weighted = settings_.proj_step_scale.size() == n;
+                if (settings_.resolve_passes > 0)
+                {
+                    resolved_kernel_step(q, input);
+                    return true;
+                }
+
                 if (step_weighted)
                 {
                     for (auto j = 0U; j < n; ++j)
@@ -421,6 +451,7 @@ namespace vamp::planning::constraint
                     }
                 }
                 integrate_step<Robot, rake>(q, gradient, settings_.descend_rate);
+                apply_box(q);
                 return true;
             }
             else
@@ -495,6 +526,149 @@ namespace vamp::planning::constraint
             }
 
             integrate_step<Robot, rake>(q, gradient, settings_.descend_rate);
+            apply_box(q);
+        }
+
+        static constexpr bool is_so2_joint(std::size_t j) noexcept
+        {
+            for (const auto c : robots::so2_offsets_v<Robot>)
+            {
+                if (j == c or j == c + 1) { return true; }
+            }
+
+            return false;
+        }
+
+        // Clamp q into the step box (set_step_box), lane by lane for the yaw pairs
+        void apply_box(Block &q) const noexcept
+        {
+            if (not box_on_)
+            {
+                return;
+            }
+
+            for (auto j = 0U; j < Robot::dimension; ++j)
+            {
+                if (is_so2_joint(j) or box_half_[j] < 0.F)
+                {
+                    continue;
+                }
+
+                q[j] = q[j].clamp(box_center_[j] - box_half_[j], box_center_[j] + box_half_[j]);
+            }
+
+            for (const auto c : robots::so2_offsets_v<Robot>)
+            {
+                if (box_half_[c] < 0.F)
+                {
+                    continue;
+                }
+
+                const float a0 = std::atan2(box_center_[c + 1], box_center_[c]);
+                std::array<float, rake> cs, sn;
+                for (auto lane = 0U; lane < rake; ++lane)
+                {
+                    const float x = q[c][{0, lane}];
+                    const float y = q[c + 1][{0, lane}];
+                    float d = std::remainder(std::atan2(y, x) - a0, 6.2831853F);
+                    d = std::max(-box_half_[c], std::min(box_half_[c], d));
+                    cs[lane] = std::cos(a0 + d);
+                    sn[lane] = std::sin(a0 + d);
+                }
+
+                q[c] = Row(cs);
+                q[c + 1] = Row(sn);
+            }
+        }
+
+        // The stacked kernel step with clamp-and-resolve (ConstraintSettings::resolve_passes): take the step, clamp it to the
+        // joint limits and the box; the joints (not yaw pairs) the clamp moved are held at their clamped values, the error
+        // their held move leaves (e - J_held g_held) goes to the free joints, and the step is solved again; repeated while
+        // new joints clamp, at most resolve_passes times. The error and Jacobian come in `input` (hinge rows masked).
+        template <typename Input>
+        void resolved_kernel_step(Block &q, const Input &input) const noexcept
+        {
+            constexpr std::size_t n = Robot::dimension;
+            constexpr std::size_t rows = Robot::stacked_rows;
+            const float rate = settings_.descend_rate;
+            const bool step_weighted = settings_.proj_step_scale.size() == n;
+            const Block q0 = q;
+            std::array<std::array<float, rake>, n> held{};   // 1: the joint is held in that lane
+            std::array<std::array<float, rake>, n> g_held{}; // the held joint's step (q0 - clamped) / rate
+            for (std::size_t pass = 0;; ++pass)
+            {
+                Input in = input;
+                for (auto j = 0U; j < n; ++j)
+                {
+                    const Row gj(g_held[j]);
+                    std::array<float, rake> free_scale;
+                    for (auto lane = 0U; lane < rake; ++lane)
+                    {
+                        free_scale[lane] = (held[j][lane] > 0.F ? 0.F : 1.F) *
+                                           (step_weighted ? settings_.proj_step_scale[j] : 1.F);
+                    }
+
+                    const Row sj(free_scale);
+                    for (auto r = 0U; r < rows; ++r)
+                    {
+                        in.err[r] = in.err[r] - input.jac[r * n + j] * gj;
+                        in.jac[r * n + j] = input.jac[r * n + j] * sj;
+                    }
+                }
+
+                Block gradient;
+                Robot::template solve_stacked_error_lm_inner<rake>(in, gradient);
+                Block raw;
+                for (auto j = 0U; j < n; ++j)
+                {
+                    std::array<float, rake> scale;
+                    for (auto lane = 0U; lane < rake; ++lane)
+                    {
+                        scale[lane] = (held[j][lane] > 0.F ? 0.F : 1.F) * (step_weighted ? settings_.proj_step_scale[j] : 1.F);
+                    }
+
+                    gradient[j] = gradient[j] * Row(scale) + Row(g_held[j]);
+                    raw[j] = q0[j] - gradient[j] * rate;
+                }
+
+                q = q0;
+                integrate_step<Robot, rake>(q, gradient, rate);
+                apply_box(q);
+                if (pass >= settings_.resolve_passes)
+                {
+                    break;
+                }
+
+                bool more = false;
+                for (auto j = 0U; j < n; ++j)
+                {
+                    if (is_so2_joint(j))
+                    {
+                        continue;
+                    }
+
+                    for (auto lane = 0U; lane < rake; ++lane)
+                    {
+                        if (held[j][lane] > 0.F)
+                        {
+                            continue;
+                        }
+
+                        const float v = q[j][{0, lane}];
+                        if (std::abs(v - raw[j][{0, lane}]) > 1e-6F * (1.F + std::abs(v)))
+                        {
+                            held[j][lane] = 1.F;
+                            g_held[j][lane] = (q0[j][{0, lane}] - v) / rate;
+                            more = true;
+                        }
+                    }
+                }
+
+                if (not more)
+                {
+                    break;
+                }
+            }
         }
 
         // Effectively unbounded drift: the deviation threshold check never trips.
@@ -557,6 +731,7 @@ namespace vamp::planning::constraint
                 }
             };
 
+            apply_box(q);   // the step box (if set) holds from the first iterate on
             const auto start = q;
             Block prev;
 
@@ -637,6 +812,9 @@ namespace vamp::planning::constraint
         std::vector<Ptr> constraints_;
         ConstraintSettings settings_;
         mutable ProjectionDiagnostics last_projection_;
+        mutable bool box_on_{false};
+        mutable std::array<float, Robot::dimension> box_center_{};
+        mutable std::array<float, Robot::dimension> box_half_{};
         bool weighted_{false};
         std::array<float, Robot::dimension> weights2_{};
     };
