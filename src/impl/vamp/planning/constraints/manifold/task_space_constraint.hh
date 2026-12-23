@@ -13,11 +13,14 @@ namespace vamp::planning::constraint
     // frame) must lie within [lower, upper] se(3) bounds of a reference frame r (wTr,
     // expressed in the world frame). Transforms are wxyz quaternion + xyz translation,
     // matching the input layout of the generated Robot::tsr_error.
-    template <typename Robot, std::size_t rake>
+    // Sphere = true (debugging, matches the scorer's ball): the kernel is Robot::tsr_sphere_error, whose rows 0 and 3 are the
+    // translation norm and the rotation angle, so the bounds on those rows give a ball of radius upper[0] (m) and upper[3]
+    // (rad); the other rows take wide bounds (lb -1e3, ub 1e3). Same solvers and input layout.
+    template <typename Robot, std::size_t rake, bool Sphere = false>
     struct TaskSpaceConstraint final
-      : HingedTSRConstraint<TaskSpaceConstraint<Robot, rake>, Robot, rake, 6 * Robot::n_eef>
+      : HingedTSRConstraint<TaskSpaceConstraint<Robot, rake, Sphere>, Robot, rake, 6 * Robot::n_eef>
     {
-        using Base = HingedTSRConstraint<TaskSpaceConstraint<Robot, rake>, Robot, rake, 6 * Robot::n_eef>;
+        using Base = HingedTSRConstraint<TaskSpaceConstraint<Robot, rake, Sphere>, Robot, rake, 6 * Robot::n_eef>;
         using Block = typename Base::Block;
         using Row = typename Base::Row;
 
@@ -57,7 +60,14 @@ namespace vamp::planning::constraint
 
         void run_kernel() const noexcept
         {
-            Robot::template tsr_error<rake>(input, this->solve);
+            if constexpr (Sphere)
+            {
+                Robot::template tsr_sphere_error<rake>(input, this->solve);
+            }
+            else
+            {
+                Robot::template tsr_error<rake>(input, this->solve);
+            }
         }
 
         // The step of ProjMethod::BoundedLS: `input` is a BoundedSolveInput (solve buffer + step limits).

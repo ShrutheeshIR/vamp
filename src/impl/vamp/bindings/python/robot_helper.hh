@@ -1870,6 +1870,25 @@ namespace vamp::binding
                                      "lower"_a,
                                      "upper"_a);
 
+                // Debugging: the same constraint with the sphere kernel (rows 0 and 3 of each end-effector are the
+                // translation norm and the rotation angle; set upper[0] and upper[3] to the radii).
+                using SphTSC = vc::TaskSpaceConstraint<Robot, rake, true>;
+                nb::class_<SphTSC, ConstraintT>(
+                    submodule,
+                    "SphereTaskSpaceConstraint",
+                    "Sphere pose constraint (debugging): per end-effector, |translation| <= upper[0] and rotation angle "
+                    "<= upper[3]; rows 1, 2, 4, 5 are free (give them lower -1000, upper 1000).")
+                    .def(
+                        nb::init<
+                            const std::array<Transform, Robot::n_eef> &,
+                            const std::array<Transform, Robot::n_eef> &,
+                            const std::array<Bound, Robot::n_eef> &,
+                            const std::array<Bound, Robot::n_eef> &>(),
+                        "eef_to_offset"_a,
+                        "world_to_reference"_a,
+                        "lower"_a,
+                        "upper"_a);
+
                 if constexpr (Robot::n_eef == 1)
                 {
                     tsc_k.def(
