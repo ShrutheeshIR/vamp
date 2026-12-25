@@ -235,7 +235,7 @@ namespace vamp::planning::constraint
                         input.upper[i] = Row::fill(Robot::upper_bound[i]) - q[i];
                     }
 
-                    derived().solve_step_bounded(gradient, input);
+                    derived().solve_step_bounded(gradient, input, method);
                     integrate_step<Robot, rake>(q, gradient, alpha);
                     return;
                 }

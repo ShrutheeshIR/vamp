@@ -103,6 +103,7 @@ namespace vamp::planning
             // Zero-initialized so partially filled blocks never read uninitialized lanes.
             alignas(FloatVectorAlignment) std::array<float, n_blocks * dim * width> data = {};
             std::array<std::uint32_t, leaf_capacity> indices = {};
+            std::array<float, leaf_capacity> penalty = {};  // per point, added to its distance (see insert)
             std::uint32_t count = 0;
 
             [[nodiscard]] auto coord(std::size_t i, std::size_t j) const noexcept -> float
@@ -115,7 +116,7 @@ namespace vamp::planning
                 return Row(data.data() + (block * dim + j) * width);
             }
 
-            void append(const std::array<float, dim> &q, std::uint32_t index) noexcept
+            void append(const std::array<float, dim> &q, std::uint32_t index, float pen = 0.F) noexcept
             {
                 for (auto j = 0U; j < dim; ++j)
                 {
@@ -123,6 +124,7 @@ namespace vamp::planning
                 }
 
                 indices[count] = index;
+                penalty[count] = pen;
                 count++;
             }
         };
@@ -187,7 +189,10 @@ namespace vamp::planning
             init_root();
         }
 
-        void insert(std::size_t index, const float *q)
+        // penalty: a nonnegative per-point term in the metric's units, fixed at insertion; the point's distance to any
+        // query is then d + penalty. Box bounds and the leaf scan's partial sums ignore it (it only adds), so pruning stays
+        // exact. 0: no change (bit-identical).
+        void insert(std::size_t index, const float *q, float penalty = 0.F)
         {
             std::array<float, dim> qa;
             std::copy_n(q, dim, qa.begin());
@@ -225,7 +230,7 @@ namespace vamp::planning
                     continue;
                 }
 
-                leaves_[nodes_[ni].leaf].append(qa, static_cast<std::uint32_t>(index));
+                leaves_[nodes_[ni].leaf].append(qa, static_cast<std::uint32_t>(index), penalty);
                 size_++;
                 return;
             }
@@ -530,7 +535,9 @@ namespace vamp::planning
                 const auto lanes = std::min<std::size_t>(width, leaf.count - block * width);
                 for (auto lane = 0U; lane < lanes; ++lane)
                 {
-                    visit(acc[lane], leaf.indices[block * width + lane]);
+                    const float pen = leaf.penalty[block * width + lane];
+                    const float d2 = pen > 0.F ? (std::sqrt(acc[lane]) + pen) * (std::sqrt(acc[lane]) + pen) : acc[lane];
+                    visit(d2, leaf.indices[block * width + lane]);
                 }
             }
         }
@@ -696,7 +703,7 @@ namespace vamp::planning
 
                 auto &child = (i < half) ? left : right;
                 grow(child, tmp);
-                leaves_[child.leaf].append(tmp, snapshot.indices[pos]);
+                leaves_[child.leaf].append(tmp, snapshot.indices[pos], snapshot.penalty[pos]);
             }
 
             const auto ci = static_cast<std::uint32_t>(nodes_.size());

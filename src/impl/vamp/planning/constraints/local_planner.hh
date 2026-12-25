@@ -63,6 +63,8 @@ namespace vamp::planning::constraint
         float step_length{0.F};           // the step the steer asked for (min(distance, range)), in the planner's metric
         float drift_limit{0.F};           // 2 x step_length: the largest allowed distance of the endpoint from the start
         float drift{0.F};                 // the winning lane's distance from the start in joints (set once a lane won)
+        bool old_outer_trip{false};       // with a time budget: the L2 endpoint guard (drift > 2 x step_length) would have rejected
+                                          // the step (diagnostic; the planner's clock check applies the physical bound instead)
         std::array<float, 32> endpoint{}; // the winning lane's projected state (first state_dimension entries), set once a lane won
         int winner_lane{-1};              // the first lane of the perturbed step that projected (-1: none)
         ProjectionDiagnostics projection; // how the steer's own projection (project_any) ended
@@ -199,11 +201,12 @@ namespace vamp::planning::constraint
         {
             chain_.clear();
             diag_ = {};
+            has_trace_ = false;
 
             const bool reach = distance < range;
             const float step_length = (reach) ? distance : range;
             diag_.step_length = step_length;
-            const float drift_basis = std::max(step_length, constraints.settings().drift_floor);
+            const float drift_basis = step_length;
             diag_.drift_limit = 2.F * drift_basis;
             const auto vector = (target - from) * ((reach) ? 1.F : range / distance);
 
@@ -236,7 +239,7 @@ namespace vamp::planning::constraint
             const auto winner = [&]
             {
                 return on_manifold(
-                    block, [&](Block &q) { return constraints.project_any(q, step_length * constraints.settings().drift_scale); });
+                    block, [&](Block &q) { return constraints.project_any(q, step_length); });
             }();
             diag_.projection = constraints.last_projection();
             if (winner < 0)
@@ -263,7 +266,13 @@ namespace vamp::planning::constraint
             static_assert(state_dimension <= 32);
             for (auto j = 0U; j < state_dimension; ++j) { diag_.endpoint[j] = next_arr[j]; }
             diag_.drift = std::sqrt(drift2);
-            if (drift2 > 4.F * drift_basis * drift_basis)
+            if (drift2 > 4.F * drift_basis * drift_basis and constraints.time_budget() > 0.F)
+            {
+                // timed: the endpoint's travel is checked against the window by the planner's clock (the same physical bound
+                // the projection ran with); the L2 guard is only recorded
+                diag_.old_outer_trip = true;
+            }
+            else if (drift2 > 4.F * drift_basis * drift_basis)
             {
                 diag_.failure = SteerFailure::Drift;
                 return {SteerStatus::Trapped, chain_};
@@ -300,6 +309,11 @@ namespace vamp::planning::constraint
             }
 
             next = waypoints.back();
+            // the traced path of this step (from, then the projected lanes up to its end), read by the timed planners'
+            // clock: the time a step needs is that of the path it traces, not of the straight line between its ends
+            last_from_ = from;
+            last_trace_ = waypoints;
+            has_trace_ = true;
             if (constraints.settings().emit_all_waypoints)
             {
                 chain_.assign(waypoints.begin(), waypoints.end());
@@ -356,9 +370,21 @@ namespace vamp::planning::constraint
         // non-projecting local planners.
         float connect_slack;
 
+        // The last successful steer's start and traced lanes (the last lane is the step's end); false after a failed steer.
+        inline auto last_trace(Configuration &from, Waypoints &lanes) const noexcept -> bool
+        {
+            if (not has_trace_) { return false; }
+            from = last_from_;
+            lanes = last_trace_;
+            return true;
+        }
+
     private:
         mutable std::vector<Configuration> chain_;
         mutable SteerDiagnostics diag_;
+        mutable Configuration last_from_;
+        mutable Waypoints last_trace_;
+        mutable bool has_trace_{false};
 
         using Row = FloatVector<rake, 1>;
 

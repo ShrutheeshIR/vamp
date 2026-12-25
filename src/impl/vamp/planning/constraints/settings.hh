@@ -28,12 +28,6 @@ namespace vamp::planning::constraint
         // Convergence threshold on the squared constraint-violation error.
         float tolerance = 1e-6F;
 
-        // Multiplies the step length the constrained local planner hands a steer's projection as its drift bound (the
-        // guard trips beyond 2 x step length x drift_scale).
-        float drift_scale = 1.F;
-        // Experiment: the drift check after a steer's projection uses max(step_length, drift_floor) in place of step_length, so a
-        // short step (a sample close to the node) is not held to a tiny limit. 0 (the default) is the unchanged check.
-        float drift_floor = 0.F;
         // Experiment: if false, the previous-iterate drift check is skipped (only the from-start check remains).
         bool drift_check_prev = true;
         bool drift_check_start = true;
@@ -82,16 +76,19 @@ namespace vamp::planning::constraint
         // the step per constraint. The method does not apply to it; it takes the joint limits by clamping.
         bool stacked = false;
 
-        // Per-joint weights of the metric the drift guards of a projection (and the constrained local planner's steer
-        // and trace) measure in, one per joint; empty means every weight is 1. A projection stops when it drifts
-        // further than twice the step it was asked to make: with weights, that distance and the step are in the same
-        // weighted metric (see TaskSpaceRRTCSettings::joint_weights).
+        // The one joint metric W of the run, one weight per joint (empty: every weight 1), normally 1 / the joint's speed limit
+        // (the same values as TaskSpaceRRTCSettings::joint_weights). The drift guards of a projection and of the constrained
+        // local planner's steer and trace measure in it (a projection stops when it drifts further than twice the step it was
+        // asked to make, both in W), and the stacked step solves in it: min |dq|_W subject to the linearised constraints,
+        // W^-1 J^T (J W^-2 J^T + lambda I)^-1 e, by scaling the Jacobian's columns by s_j = (1 / w_j) / rms(1 / w) before
+        // the solver and the step by s_j after (the rms keeps the damping lambda on the scale of the unweighted step).
         std::vector<float> metric_weights;
 
-        // Per-joint diagonal step scale s_j for the stacked LM solve: solves
-        // W^-1 J^T (J W^-1 J^T + lambda I)^-1 e with W^-1 = diag(s_j^2) by scaling
-        // Jacobian columns by s_j before the solver and the resulting gradient by s_j after.
-        // Empty (default) = unweighted (s_j = 1).
-        std::vector<float> proj_step_scale;
+        // Bounded projection (opt-in; 0, the default, keeps the plain clamp). With the stacked step (`stacked`), each
+        // iteration's step is clamped to the joint limits and to the step box (ConstraintSet::set_step_box, if set), and
+        // then solved again with the clamped joints held at their clamped values and the error they leave handed to the
+        // free joints, up to this many times (each pass fixes the joints the last one clamped). The yaw (cos, sin) pairs
+        // are clamped to the box but never held. Without `stacked` only the box clamp applies.
+        std::size_t resolve_passes = 0;
     };
 }  // namespace vamp::planning::constraint

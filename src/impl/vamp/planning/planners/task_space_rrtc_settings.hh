@@ -99,8 +99,10 @@ namespace vamp::planning
         // A node whose earliest arrival is past due(t_c) + this is refused; a node within it is clamped up to that arrival.
         // Negative (the default) is time_tol. 0 clamps only within the child's own due time.
         float time_clamp_limit = -1.F;
-        // The joints of the planar base's x and y (indices into the state) for the base's own step. Empty: the joints with a metric weight below 0.5.
-        std::vector<std::size_t> base_step_joints;
+        // The planar base's x and y joints (two indices into the state), empty by default. The base has no real bounds, so a
+        // random sample carries no base: these joints are left out of the nearest-neighbor metric, and the base takes its own
+        // step (base_step_min / base_step_grow / base_step_max, which then must be set).
+        std::vector<std::size_t> base_joints;
 
         // Off by default (1 keeps every node): the goal-directed walk adds every node it creates to the path
         // structure (so a solution path stays continuous), but only this fraction of them to the nearest-neighbor tree, which
@@ -115,61 +117,37 @@ namespace vamp::planning
         // step), since the frontier's distance to the sample is not measured. Each successful attempt is followed by a walk.
         bool frontier_attempt = false;
 
-        // Off by default (1). Timed only: the nearest-node attempt compares candidates by their squared metric distance, times
-        // this factor when the candidate is not early by the schedule (late by > -0.01 s). A factor above 1 makes an early
-        // candidate win unless a non-early one is much closer. Off reproduces the plain metric choice.
-        float nn_nonearly_penalty = 1.F;
-
-        // Off by default (1e30). Timed only: the nearest-node attempt skips any candidate whose parent is late by more than this
-        // (seconds; 0 = parents must be on time or early). If no candidate passes, the frontier node is used as before.
-        float nn_late_gate = 1e30F;
-
-        // Off by default. Timed only: a walk node (a continuation of an accepted attempt) arrives at the earlier of its
-        // offset-based time and the parent's time plus travel, floored at due - time_tol (the window's lower edge), instead of
-        // inheriting the parent's offset.
-        bool walk_travel_arrival = false;
-
-        // Off by default (1e30). Timed only: the time offset drawn per iteration is capped from above at this value (seconds), so a
-        // node cannot be placed later than due(t) + cap. The window widens upward while the frontier stalls, so this stops late nodes.
-        float time_offset_cap = 1e30F;
-
-        // Diagnostics (lineage analysis, 0 = off). Timed only: TIMELOGQ prints every non-walk refused edge in iterations
-        // [tree_dump_iter - 1000, tree_dump_iter) with its parent index and tree size, and at iteration tree_dump_iter the
-        // whole tree is printed (TREENODE idx parent t tau due cfg..., then TREEEND).
-        std::size_t tree_dump_iter = 0;
-
-        // Experiment (lineage, 0 = off). Timed only: when the time window cuts a refused step's chain, the extension is retried
-        // from ancestors of its start at depths 1, 2, 3, 5, 8, 13, 21, 32 (nearest first), at most this many attempts. The
-        // first attempt that reaches the target on time is kept; the cut chain's nodes stay in the tree as before.
-        std::size_t reparent_attempts = 0;
-
-        // Off by default (1e30). Timed only: the frontier attempt is skipped on an iteration whose frontier node is late by at
-        // least this many seconds. Saves the attempt; the tree is unchanged by the skip itself.
-        float frontier_skip_late = 1e30F;
-
-        // Off by default (0): an adaptive t window for the nearest-node attempt. It starts from the tree nodes within `band_r0` of t behind the
-        // highest t (the nearest of up to `band_cands` random ones to the sample, no redraw); the window grows as band_r0 * 2^(stalled iterations / band_T) while the
-        // highest t does not improve and resets when it does; once it covers all of t the pick is the plain nearest node. Capped at band_cap.
+        // Off by default (0): the band, an adaptive t window for the nearest-node attempt (restored 2026-12-24 from the old
+        // build). The nearest-node attempt picks its parent among the nearest-neighbor tree's nodes within band_r0 of t
+        // behind the frontier (the nearest of up to band_cands of them, in the tree's own metric), and its sample's t is
+        // drawn in [t_front - radius, t_front + band_r0]. The radius grows as band_r0 * 2^(stalled iterations / band_T),
+        // capped at band_cap, while the frontier's t does not advance, and resets when it does; once it covers all of t
+        // the pick is the plain nearest node.
         float band_r0 = 0.F;
         float band_T = 30.F;
         float band_cap = 2.F;
         std::size_t band_cands = 1500;
-        // Off by default: subsample band_cands uniformly over non-empty t-bins instead of uniformly over nodes.
+        // Off by default: draw the band_cands candidates uniformly over the band's non-empty t-bins (1000 bins over t)
+        // instead of uniformly over its nodes, so a pile-up of nodes in part of the band does not take most picks.
         bool band_bin_uniform = false;
-        // Off by default: draw bw_radius log-uniformly in [band_r0, min(band_cap, t_front, r0 * 2^(stall/band_T))] per iteration.
-        bool band_log_uniform = false;
+        // Timed planning: a node's lateness is added to the nearest-neighbor distance (nn extend's parent pick, the kd-tree
+        // and the band's pick), both in seconds (the joint metric W = 1/v): tau - (due(t) - time_tol +
+        // time_early_margin), 0 at the window's early edge. A late parent has little time budget left for its next step.
+        bool nn_lateness = false;
 
-        // With t_step_cap (the decoupled step), off by default (0): the planar x and y of a mobile base (the joints with a metric
-        // weight below 0.5) take a step of their own in an exploration step: a random direction in the plane and a length drawn
-        // log-uniformly in [base_step_min, base_step_max] (metres), so most steps are short (about the distance the hands move for
-        // the t step) and some are long enough to reorient. These joints are left out of the step's distance.
+
+        // Diagnostics (0 = off). Timed only: TIMELOGQ prints every non-walk refused edge in iterations
+        // [tree_dump_iter - 1000, tree_dump_iter) with its parent index and tree size, and at iteration tree_dump_iter the
+        // whole tree is printed (TREENODE idx parent t tau due cfg..., then TREEEND).
+        std::size_t tree_dump_iter = 0;
+
+        // The base's own step (dynamic-domain style), off by default (0). Needs the decoupled step (t_step_cap > 0) and
+        // base_joints. Each node keeps its own radius r, starting at base_step_min (r0): an exploration step from the node
+        // samples its base xy uniformly in the disk of radius r around the node's base, and the radius is multiplied by
+        // base_step_grow (> 1, capped at base_step_max) when the step's projection fails (NoLaneProjected); a failed grow
+        // step is not added to the tree, and a node keeps its radius on success. Units: those of the base joints (m).
         float base_step_min = 0.F;
         float base_step_max = 0.F;
-
-        // Off by default (0): the per-node base radius. With base_step_grow > 1 (needs the own base step), each node keeps its
-        // own radius r, starting at base_step_min (r0). An exploration step from the node samples its base xy uniformly in the
-        // disk of radius r. The radius is multiplied by base_step_grow (capped at base_step_max) when the step's projection
-        // fails (NoLaneProjected). A failed grow step is not added to the tree; the node's radius is kept on success.
         float base_step_grow = 0.F;
 
         // For planning in a CurveSpace (the Python task_space_rrtc_curve): after a solve, insert states until consecutive
@@ -190,18 +168,13 @@ namespace vamp::planning
         // robot's own space.
         bool monotone_t = true;
 
-        // For a Space with a curve parameter t: per-joint weights of the metric (the robot's joints, in order; empty
-        // means every weight is 1). The metric becomes sqrt(sum (w_j dq_j)^2 + (parameter_weight dt)^2): the
-        // nearest-neighbor tree, the step length (`range`), the goal walk's step and the drift guards of the projection
-        // and of the steer all measure in it. It makes joints of different units comparable (a planar base's metres
-        // against the arms' radians): the straight lines, and so the direction of a step, do not change, only how far
-        // along it a step of `range` goes and what counts as drift. Must have one entry per joint to take effect.
+        // For a Space with a curve parameter t: the one joint metric W of the run, one weight per joint (the robot's joints, in
+        // order; empty means every weight is 1), normally 1 / the joint's speed limit, so a distance is the time a move takes at
+        // full speed. The metric is sqrt(sum (w_j dq_j)^2 + (parameter_weight dt)^2): the nearest-neighbor tree (without
+        // base_joints), the step length (`range`) and the goal walk's step measure in it; the projection's step and drift guard
+        // use the same W through ConstraintSettings::metric_weights, which the caller sets to the same values.
         std::vector<float> joint_weights;
 
-        // For a Space with a curve parameter t: per-joint weights of the nearest-neighbor metric alone (the band pick and
-        // the tree's nearest), one entry per joint; empty means joint_weights. The step length, the steer's drift guards and
-        // the goal walk keep joint_weights, so only which node is picked changes. Variants of the NN choice (2026-12-04).
-        std::vector<float> nn_joint_weights;
 
         // For a Space with a curve parameter t: the goal walk accepts a step if it advances t (progress along the
         // curve), instead of if the squared error to the region at the end of the curve decreases. On a curve whose hands
@@ -212,5 +185,42 @@ namespace vamp::planning
         // For a Space with a curve parameter t: the goal walk takes its step in t alone, the joints stay at the current
         // node's values. Off by default (the joint step as before).
         bool walk_advance_t_only = false;
+
+        // For a Space with a curve parameter t: every goal-walk step after an extend also moves the joints this fraction of
+        // the way toward that extend's random sample (all joints but the base joints; a (cos, sin) pair is renormalized), so the
+        // sample keeps steering the posture along the walk; walks without an extend before them are not aimed. 0 (default):
+        // off, the walk as before. The fraction fades along the walk: at walk step n it is
+        // walk_aim_fraction * exp(-n / walk_aim_decay) (walk_aim_decay in walk steps; <= 0: constant).
+        float walk_aim_fraction = 0.F;
+        float walk_aim_decay = 10.F;
+
+
+
+        // Timed only; 0 by default. The early edge of every node's window moves in by this much (s): a node is placed no
+        // earlier than due - time_tol + time_early_margin. A waypoint between two nodes gets its time by interpolation,
+        // which can fall a few ms before the edge where the schedule bends; the late edge (due + time_tol) is unchanged.
+        float time_early_margin = 0.F;
+
+
+
+        // Timed only, off by default: the frontier attempt starts from the highest-t node that still has timing slack (lateness
+        // tau - due < 0.5 time_tol), falling back to the highest-t node when no node has slack, so the attempt does not lock onto
+        // a node too late for any child.
+        bool slack_frontier = false;
+
+        // Timed curve planning only, off by default: RRT-Connect's second tree, grown backward in time from the end of the
+        // curve. On the ik_rate fraction of iterations: while fewer than ik_pool_size roots exist, one root draw (a random
+        // sample at t = 1 with its planar base at backward_base_xy, projected onto the curve + CoM there, kept if in bounds
+        // and collision-free; its time is the latest arrival due(1) + time_clamp_limit), else one backward extension (the
+        // decoupled step mirrored: joints <= range toward a sample in W without the base, t back by <= t_step_cap, stopping at
+        // the previous waypoint) and a backward walk (joints held, t back one waypoint per step, max_greedy_steps). The
+        // backward clock keeps for every node the latest arrival that still reaches its root in time:
+        // tau = min(due + limit, tau_parent - travel), refused below due - time_tol + time_early_margin. After every forward
+        // walk (and every backward walk), a connect follows the other tree's nearest node's chain toward t = 1: one step per
+        // chain node, the joints moving at most `range` (W) toward the chain's posture at that node's t; it joins when it
+        // reaches a chain node exactly, no later than that node's latest arrival.
+        bool backward_tree = false;
+        std::vector<float> backward_base_xy;   // the planar base x, y the root samples start from (the planner's frame)
+        bool backward_log = false;             // print a BTLOG line per connect attempt (stderr)
     };
 }  // namespace vamp::planning

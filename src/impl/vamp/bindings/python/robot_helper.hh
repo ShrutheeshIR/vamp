@@ -1081,7 +1081,8 @@ namespace vamp::binding
             float range,
             const Env &env,
             ConstraintVec manifold,
-            const ConstraintSettings &cs)
+            const ConstraintSettings &cs,
+            float time_budget)
             -> std::tuple<
                 std::uint8_t,
                 std::vector<std::array<float, Robot::dimension>>,
@@ -1095,7 +1096,10 @@ namespace vamp::binding
             const CurveLP lp(manifold_set);
             const auto a = Space::make_state(Input::to(from), from_t);
             const auto b = Space::make_state(Input::to(target), target_t);
+            // timed planning: the steer's time budget (s), as the planner sets it around a walk or explore steer (< 0: none)
+            lp.constraints.set_time_budget(time_budget);
             const auto extension = lp.steer(a, b, distance, range, true, make_environment<Robot>(env));
+            lp.constraints.set_time_budget(-1.F);
 
             std::vector<std::array<float, Robot::dimension>> joints;
             std::vector<float> parameters;
@@ -1145,6 +1149,12 @@ namespace vamp::binding
             info["trace_substeps"] = diag.trace_substeps;
             info["trace_drift2"] = diag.trace_drift;
             info["trace_projection"] = projection_info(diag.trace_projection);
+            {
+                // the winning lane's projected endpoint (joints then t), set once a lane projected
+                std::vector<float> endpoint(diag.endpoint.begin(), diag.endpoint.begin() + Robot::dimension + 1);
+                info["endpoint"] = endpoint;
+                info["travel_start"] = diag.projection.travel_start;
+            }
             return {static_cast<std::uint8_t>(extension.status), joints, parameters, info};
         }
 
@@ -2422,6 +2432,7 @@ namespace vamp::binding
                         "environment"_a,
                         "manifold_constraints"_a,
                         "constraint_settings"_a = vc::ConstraintSettings{},
+                        "time_budget"_a = -1.F,
                         "One extension of task_space_rrtc_curve, as its explore step calls it: the constrained local "
                         "planner's steer from (start, start_t) toward (target, target_t), `distance` apart in the "
                         "planner's metric (joints and parameter_weight * dt) and at most `range` per step. Returns "

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <type_traits>
+#include <utility>
 
 #include <vamp/planning/constraints/manifold/constraint.hh>
 #include <vamp/planning/constraints/utils.hh>
@@ -72,7 +74,7 @@ namespace vamp::planning::constraint
 
         // The step of ProjMethod::BoundedLS: `input` is a BoundedSolveInput (solve buffer + step limits).
         template <typename Input>
-        void solve_step_bounded(Block &gradient, const Input &input) const noexcept
+        void solve_step_bounded(Block &gradient, const Input &input, [[maybe_unused]] ProjMethod method) const noexcept
         {
             Robot::template solve_tsr_error_bounded_ls<rake>(input, gradient);
         }
