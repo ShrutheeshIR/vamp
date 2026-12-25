@@ -55,7 +55,7 @@ unchanged), `walk_advance_t_only`, `time_early_margin`, discretisation
 | `speed_box`, `speed_box_scale`, `walk_dt` | planner-study P1 / P2 (`planner-study.patch`) |
 | base step log-uniform mode (`base_step_grow <= 1`) | superseded by the per-node radius |
 | `nn_joint_weights`, `unified_time_metric` (additive time score in NN, base dropped from NN only with the base step) | superseded by the one metric W |
-| `ProjMethod.InnerLMBaseWeighted`, `BoundedLSBaseWeighted` (cricket `kBaseWeight` kernels; still generated in the robot header, unused), `scripts/cpp/base_weight_projection_test.cc` | hardcoded base weight |
+| `ProjMethod.InnerLMBaseWeighted`, `BoundedLSBaseWeighted` (cricket `kBaseWeight` kernels; the generated `*_basew` kernels were also deleted from `rby1_tool.hh` on 2026-12-25; cricket's `codegen.cc` still emits them on regeneration), `scripts/cpp/base_weight_projection_test.cc` | hardcoded base weight |
 | `ConstraintSettings.drift_scale`, `drift_floor`, `proj_step_scale` | experiments / derived from W now |
 | RB-Y1 torso-cell census, `j < 4` base/arm NN split, wrist-joint (16, 23) refusal log | RB-Y1-specific diagnostics |
 
