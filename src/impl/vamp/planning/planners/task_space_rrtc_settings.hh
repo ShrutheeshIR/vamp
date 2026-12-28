@@ -130,6 +130,13 @@ namespace vamp::planning
         // Off by default: draw the band_cands candidates uniformly over the band's non-empty t-bins (1000 bins over t)
         // instead of uniformly over its nodes, so a pile-up of nodes in part of the band does not take most picks.
         bool band_bin_uniform = false;
+        // Off by default (0): the share of nearest-neighbor attempts that ignore the band: the sample's t is drawn over all of t
+        // and the parent is the nearest node of the whole tree (plain RRT), so every part of the tree stays extendable and the
+        // search keeps the probabilistic completeness of RRT while the band speeds up the rest.
+        float plain_fraction = 0.F;
+        // Off by default: print to stderr one STARREP line per parent-choice re-parent and one REWIRE line per rewire
+        // (t of parent and child, times, travel), to compare the planner's edge times with the retimed trajectory.
+        bool star_log = false;
         // Timed planning: a node's lateness is added to the nearest-neighbor distance (nn extend's parent pick, the kd-tree
         // and the band's pick), both in seconds (the joint metric W = 1/v): tau - (due(t) - time_tol +
         // time_early_margin), 0 at the window's early edge. A late parent has little time budget left for its next step.
@@ -246,5 +253,35 @@ namespace vamp::planning
         bool guide_explore = false;
         float guide_explore_fraction = 1.F;
         float guide_explore_radius = 0.F;
+
+        // RRT*-lite by arrival time (planner-study P3, timed only; 0 = off). Forward tree only. When a node is added, its parent
+        // is the one among the parent_k nearest tree nodes (and the proposed parent) that gives the earliest arrival
+        // (tau_parent + traced travel), among those whose edge passes lp.validate, whose t is not above the node's and with no
+        // stop waypoint strictly between; the node then arrives at that earliest time, floored at its window's early edge
+        // (due - time_tol + time_early_margin). rewire (needs parent_k and monotone_t): afterwards each of those neighbours with
+        // a higher t whose arrival through the new node is earlier by more than 1e-4 s takes the new node as its parent (edge
+        // validated); its subtree keeps its times, which stay feasible since the parent only arrives earlier.
+        std::size_t parent_k = 0;
+        bool rewire = false;
+
+        // Reach data (planner-study, opt-in; empty reach_t = off): the end effectors' planar targets reach_xy[(k * E + e) * 2
+        // + {0, 1}] at the curve parameters reach_t[k] (linear between them), E = reach_radius.size(); reach_radius[e]: an upper
+        // bound on the planar distance from the base point (state joints reach_joints: base x, base y) to end effector e over
+        // every configuration, plus reach_margin. dead_speed (m/s, > 0; timed, forward tree only): a new node is refused when,
+        // for some later knot k, the base cannot come within reach of an end effector's target there by due(reach_t[k]) + the
+        // window's late edge at this planar speed, from the node's arrival time. reach_reject: an exploration target whose base
+        // is out of reach of some end effector's target at the target's t is dropped before its steer (forward tree only).
+        std::vector<float> reach_t;
+        std::vector<float> reach_xy;
+        std::vector<float> reach_radius;
+        std::vector<std::size_t> reach_joints;
+        float reach_margin = 0.F;
+        float dead_speed = 0.F;
+        bool reach_reject = false;
+
+        // Timed only, forward tree, with the decoupled step (t_step_cap > 0); off by default (0). The exploration step's joint
+        // move is shrunk (every joint by one factor, t kept) so that its travel at the joint speeds fits time_step_fit x the
+        // time the window still allows: due(t_target) + time_tol - tau(nearest).
+        float time_step_fit = 0.F;
     };
 }  // namespace vamp::planning

@@ -145,9 +145,20 @@ namespace vamp::planning::constraint
             bool = true) const noexcept -> bool
         {
             Waypoints waypoints;
-            return trace(a, b, e, waypoints) and
-                   (Traits::ambient(waypoints.back()) - Traits::ambient(b)).squared_l2_norm() <
-                       constraints.settings().endpoint_tolerance2;
+            has_validate_trace_ = false;
+            const bool ok = trace(a, b, e, waypoints) and
+                            (Traits::ambient(waypoints.back()) - Traits::ambient(b)).squared_l2_norm() <
+                                constraints.settings().endpoint_tolerance2;
+            if (ok)
+            {
+                // the traced path of this edge, for the timed planners' clock (as a steer's, see last_trace); the last lane,
+                // within the endpoint tolerance of b, is replaced by b, the edge's end
+                validate_from_ = a;
+                validate_trace_ = waypoints;
+                validate_trace_.back() = b;
+                has_validate_trace_ = true;
+            }
+            return ok;
         }
 
         // The local path a -> b is defined by its projected chain: on success the extension
@@ -379,12 +390,25 @@ namespace vamp::planning::constraint
             return true;
         }
 
+        // The last successful validate's start and traced lanes (the last lane is the edge's end b); false after a failed
+        // validate. Kept apart from last_trace, so a validate never replaces a steer's trace.
+        inline auto last_validate_trace(Configuration &from, Waypoints &lanes) const noexcept -> bool
+        {
+            if (not has_validate_trace_) { return false; }
+            from = validate_from_;
+            lanes = validate_trace_;
+            return true;
+        }
+
     private:
         mutable std::vector<Configuration> chain_;
         mutable SteerDiagnostics diag_;
         mutable Configuration last_from_;
         mutable Waypoints last_trace_;
         mutable bool has_trace_{false};
+        mutable Configuration validate_from_;
+        mutable Waypoints validate_trace_;
+        mutable bool has_validate_trace_{false};
 
         using Row = FloatVector<rake, 1>;
 
