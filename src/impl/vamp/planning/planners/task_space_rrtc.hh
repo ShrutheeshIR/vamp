@@ -753,6 +753,64 @@ namespace vamp::planning
             };
 
             // Greedy walk from `node` toward the region: one clamped LM step per added node.
+            // Base guide (TaskSpaceRRTCSettings::guide_t, opt-in): the guide's planar base position and yaw at curve parameter t
+            const bool guided = Traits::extra > 0 and not settings.guide_t.empty();
+            if (guided and (settings.guide_x.size() != settings.guide_t.size() or settings.guide_y.size() != settings.guide_t.size() or
+                            settings.guide_joints.size() != 2 or settings.guide_joints[0] >= ambient_dimension or
+                            settings.guide_joints[1] >= ambient_dimension))
+            {
+                throw std::invalid_argument("base guide: guide_x / guide_y must match guide_t, and guide_joints must be two joint indices");
+            }
+            const bool yaw_guided = guided and not settings.guide_yaw.empty();
+            if (yaw_guided and (settings.guide_yaw.size() != settings.guide_t.size() or
+                                settings.guide_yaw_joint + 1 >= ambient_dimension or not is_so2_cos(settings.guide_yaw_joint)))
+            {
+                throw std::invalid_argument("base guide: guide_yaw must match guide_t, and guide_yaw_joint must be the cos index of a continuous joint");
+            }
+            const auto guide_lerp = [&](const std::vector<float> &y, float t) -> float
+            {
+                const auto &x = settings.guide_t;
+                if (t <= x.front()) { return y.front(); }
+                if (t >= x.back()) { return y.back(); }
+                const auto k = static_cast<std::size_t>(std::upper_bound(x.begin(), x.end(), t) - x.begin());
+                const float w = (t - x[k - 1]) / (x[k] - x[k - 1]);
+                return y[k - 1] + w * (y[k] - y[k - 1]);
+            };
+            // Move the base joints (and yaw) of `target` toward the guide at t_new, from `from`: guide_gain of the gap, each
+            // capped by its joint speed over |due(t_new) - due(t_from)| / (1 + time_margin) when timed. `jitter` (m) moves
+            // the guide point by a uniform offset in a disk (exploration). Returns nothing; writes target's base entries.
+            std::size_t guide_walk_steps = 0, guide_explore_steps = 0;   // diagnostics
+            const auto guide_pull = [&](const float *from, float *target, float t_from, float t_new, float jitter, std::uint32_t &st)
+            {
+                const float due_dt = timed ? std::abs(due_at(t_new) - due_at(t_from)) : 0.F;
+                const auto cap_of = [&](std::size_t j)
+                { return timed ? settings.joint_speed[j] * due_dt / (1.F + settings.time_margin) : 1e30F; };
+                float g[2] = {guide_lerp(settings.guide_x, t_new), guide_lerp(settings.guide_y, t_new)};
+                if (jitter > 0.F)
+                {
+                    const float rr = jitter * std::sqrt(xorshift01(st));
+                    const float ang = 6.2831853F * xorshift01(st);
+                    g[0] += rr * std::cos(ang);
+                    g[1] += rr * std::sin(ang);
+                }
+                for (std::size_t a = 0; a < 2; ++a)
+                {
+                    const std::size_t j = settings.guide_joints[a];
+                    const float cap = cap_of(j);
+                    target[j] += std::max(-cap, std::min(cap, settings.guide_gain * (g[a] - from[j])));
+                }
+                if (yaw_guided)
+                {
+                    const std::size_t j = settings.guide_yaw_joint;
+                    const float a0 = std::atan2(target[j + 1], target[j]);
+                    const float cap = cap_of(j);
+                    const float d = std::max(-cap, std::min(cap, settings.guide_gain *
+                                                                   std::remainder(guide_lerp(settings.guide_yaw, t_new) - a0, 6.2831853F)));
+                    target[j] = std::cos(a0 + d);
+                    target[j + 1] = std::sin(a0 + d);
+                }
+            };
+
             const auto walk_impl_t = [&](Tree &T, std::size_t node)
             {
                 auto &free_index = T.free_index;
@@ -861,6 +919,21 @@ namespace vamp::planning
 
                     }
 
+                    // base guide: the target's base moves toward the guide at the step's new t (forward tree only)
+                    bool guided_step = false;
+                    if constexpr (Traits::extra > 0)
+                    {
+                        guided_step = guided and T.fwd and
+                                      (settings.guide_walk_fraction >= 1.F or
+                                       (settings.guide_walk_fraction > 0.F and xorshift01(T.base_state) < settings.guide_walk_fraction));
+                        if (guided_step)
+                        {
+                            const float t_new = next[ambient_dimension];
+                            guide_pull(q.data(), next.data(), q[ambient_dimension], t_new, 0.F, T.base_state);
+                            guide_walk_steps++;
+                        }
+                    }
+
                     if constexpr (LocalPlanner::projecting and Traits::extra > 0)
                     {
                         // On a curve manifold the LM point is only a target: it heads straight for the region and
@@ -868,16 +941,16 @@ namespace vamp::planning
                         // every extension of a constrained RRT does (with the continuity and collision checks), and
                         // returns the chain of on-manifold waypoints. The walk then judges the chain's endpoint.
                         float aimed_norm = norm;
-                        if (not aim.empty())
+                        if (not aim.empty() or guided_step)
                         {
                             // the joints (not the base joints) move the fraction of the way toward the aim; a (cos, sin) pair is
                             // renormalized; the step length then counts the joint move with the t step
                             // fading along the walk (walk_aim_decay walk steps per e-fold; <= 0: constant)
-                            const float f = settings.walk_aim_fraction *
+                            const float f = aim.empty() ? 0.F : settings.walk_aim_fraction *
                                             (settings.walk_aim_decay > 0.F ? std::exp(-static_cast<float>(step) / settings.walk_aim_decay) : 1.F);
                             for (auto j = 0U; j < ambient_dimension; ++j)
                             {
-                                if (not is_base(j)) { next[j] += f * (aim[j] - next[j]); }
+                                if (not is_base(j) and not aim.empty()) { next[j] += f * (aim[j] - next[j]); }
                             }
                             for (auto j = 0U; j + 1 < ambient_dimension; ++j)
                             {
@@ -1432,6 +1505,15 @@ namespace vamp::planning
                                 const std::size_t j = settings.base_joints[k];
                                 target_array[j] = node_array[j] + len * (k == 0 ? std::cos(angle) : std::sin(angle));
                             }
+                        }
+
+                        if (guided and settings.guide_explore and own_base_step and T.fwd and
+                            (settings.guide_explore_fraction >= 1.F or xorshift01(base_state) < settings.guide_explore_fraction))
+                        {
+                            // base guide: the base heads for the guide at the new t, on top of its random own step
+                            guide_pull(node_array.data(), target_array.data(), node_array[ambient_dimension],
+                                       node_array[ambient_dimension] + t_move, settings.guide_explore_radius, base_state);
+                            guide_explore_steps++;
                         }
 
                         target_array[ambient_dimension] = node_array[ambient_dimension] + t_move;
@@ -2310,6 +2392,10 @@ namespace vamp::planning
             std::fprintf(stderr, "COUNTS extends_ok=%zu extends_failed=%zu walks=%zu walks_ok=%zu walk_steps=%zu walk_steps_ok=%zu grow_projection=%zu proj_iters_all=%zu proj_n_all=%zu\n",
                          extend_counter_succeeded, extend_counter_failed, walks_total, walks_ok, walk_steps, walk_failures[11], grow_projection,
                          proj_iters_all, proj_n_all);
+            if (guided)
+            {
+                std::fprintf(stderr, "GUIDE walk_steps=%zu explore_steps=%zu\n", guide_walk_steps, guide_explore_steps);
+            }
             if (bt_on)
             {
                 // the backward tree: root draws and why they failed, its nodes (buffer, nearest-neighbor index) and lowest t,

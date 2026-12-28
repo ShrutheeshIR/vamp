@@ -222,5 +222,29 @@ namespace vamp::planning
         bool backward_tree = false;
         std::vector<float> backward_base_xy;   // the planar base x, y the root samples start from (the planner's frame)
         bool backward_log = false;             // print a BTLOG line per connect attempt (stderr)
+
+        // Base guide (opt-in; empty guide_t = off), from planner-study.patch. For a Space with a curve parameter t: a planned
+        // path of the base's planar position, guide_x / guide_y at the curve parameters guide_t (increasing; piecewise linear
+        // between them, held beyond the ends), for the joints guide_joints (two state indices: base x, then base y). A guided
+        // goal-walk step moves those joints of its target toward the guide at the step's new t before the projection, so the
+        // base moves ahead of the hands instead of only as far as the step's projection needs. When timed, the move of joint
+        // j is capped at joint_speed[j] x |due(t_new) - due(t)| / (1 + time_margin); guide_gain (0..1) is the fraction of
+        // the remaining gap taken per step. guide_walk_fraction: the probability that a walk step is guided (1: every step).
+        std::vector<float> guide_t;
+        std::vector<float> guide_x;
+        std::vector<float> guide_y;
+        std::vector<std::size_t> guide_joints;
+        float guide_gain = 1.F;
+        float guide_walk_fraction = 1.F;
+        // Base yaw guide (opt-in; empty = off): the base yaw (rad, unwrapped) at guide_t, for the continuous joint whose
+        // (cos, sin) pair starts at state index guide_yaw_joint; turned toward by guide_gain, capped as above.
+        std::vector<float> guide_yaw;
+        std::size_t guide_yaw_joint = 0;
+        // With the own base step (per-node base radius): the exploration step's base also moves toward the guide at the
+        // step's new t (on top of its random own step), and its yaw toward the yaw guide, capped as above; on the
+        // guide_explore_fraction of steps; the guide point moved by a uniform offset in a disk of guide_explore_radius (m).
+        bool guide_explore = false;
+        float guide_explore_fraction = 1.F;
+        float guide_explore_radius = 0.F;
     };
 }  // namespace vamp::planning
